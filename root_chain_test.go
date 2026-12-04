@@ -1,0 +1,131 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+func classicalRoot(t *testing.T) rootKey {
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	s, err := ssh.NewSignerFromKey(sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rootKey{SSH: s}
+}
+
+func hybridRoot(t *testing.T) rootKey {
+	seed := make([]byte, 32)
+	rand.Read(seed)
+	pq, err := NewHybridSigner(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := ssh.NewSignerFromKey(ed25519.NewKeyFromSeed(seed))
+	return rootKey{SSH: s, PQ: pq}
+}
+
+func stateOf(k rootKey, v int64) rootState {
+	st := rootState{Pin: k.pin(), Key: authorizedKey(k.SSH.PublicKey()), Version: v}
+	if k.PQ != nil {
+		st.PQ = base64.StdEncoding.EncodeToString(k.PQ.PublicKey())
+	}
+	return st
+}
+
+// task #2928: v0 classical (today's zm1D8lhm-style root) -> v1 hybrid (the
+// post-quantum cut-over) -> v2 -> v3, each link signed by old AND new root.
+func TestRootChainHandovers(t *testing.T) {
+	now := time.Now()
+	roots := []rootKey{classicalRoot(t), hybridRoot(t), hybridRoot(t), hybridRoot(t)}
+	var chain []signedHandover
+	for v := 1; v < len(roots); v++ {
+		l, err := signHandover(roots[v-1], roots[v], "acct", int64(v), now, 365*24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, l)
+	}
+
+	// A chain of 3 handovers is followed from the original pin.
+	got, err := walkRootChain(chain, stateOf(roots[0], 0), "acct", now)
+	if err != nil || got.Pin != roots[3].pin() || got.Version != 3 || !strings.HasPrefix(got.Pin, "P3PQ:") {
+		t.Fatalf("walk from v0: %+v %v", got, err)
+	}
+	// An agent offline across 2 handovers (at v1) catches up.
+	if got, err = walkRootChain(chain, stateOf(roots[1], 1), "acct", now); err != nil || got.Version != 3 || got.Pin != roots[3].pin() {
+		t.Fatalf("catch-up from v1: %+v %v", got, err)
+	}
+	// Up to date: nothing to do.
+	if got, err = walkRootChain(chain, stateOf(roots[3], 3), "acct", now); err != nil || got.Version != 3 {
+		t.Fatalf("at v3: %+v %v", got, err)
+	}
+
+	// Rollback: an agent at v3 is never moved back, even by valid old links; a
+	// chain that stops at v1 leaves an agent at v2 where it is.
+	if got, _ = walkRootChain(chain[:1], stateOf(roots[2], 2), "acct", now); got.Version != 2 || got.Pin != roots[2].pin() {
+		t.Fatalf("rollback moved the agent: %+v", got)
+	}
+
+	// Forged link: a stolen-key attacker swaps in their own root at v2.
+	evil := hybridRoot(t)
+	forged, _ := signHandover(evil, evil, "acct", 2, now, 0)
+	bad := append(append([]signedHandover{}, chain[0]), forged, chain[2])
+	if _, err := walkRootChain(bad, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("forged link accepted")
+	}
+	// Old root stolen: the attacker signs as the real v1 but cannot sign as the new root
+	// with a key they then publish under someone else's name — and a link without the
+	// new root's signature is refused.
+	l2, _ := signHandover(roots[1], evil, "acct", 2, now, 0)
+	l2.NewSig = ""
+	if _, err := walkRootChain([]signedHandover{chain[0], l2}, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("handover without the new root's signature accepted")
+	}
+	l2, _ = signHandover(roots[1], evil, "acct", 2, now, 0)
+	l2.NewHybrid = ""
+	if _, err := walkRootChain([]signedHandover{chain[0], l2}, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("hybrid new root without its hybrid signature accepted")
+	}
+	// A hybrid old root must co-sign with ML-DSA too (Ed25519 alone is not enough).
+	l2, _ = signHandover(roots[1], roots[2], "acct", 2, now, 0)
+	l2.OldHybrid = ""
+	if _, err := walkRootChain([]signedHandover{chain[0], l2}, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("hybrid old root without its hybrid signature accepted")
+	}
+	// Gap, other account, tampered payload.
+	if _, err := walkRootChain([]signedHandover{chain[0], chain[2]}, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("gap accepted")
+	}
+	if _, err := walkRootChain(chain, stateOf(roots[0], 0), "other", now); err == nil {
+		t.Fatal("other account's chain accepted")
+	}
+	tp := chain[0]
+	tp.Payload = base64.StdEncoding.EncodeToString([]byte(strings.Replace(mustB64(t, tp.Payload), `"version":1`, `"version":1 `, 1)))
+	if _, err := walkRootChain([]signedHandover{tp}, stateOf(roots[0], 0), "acct", now); err == nil {
+		t.Fatal("tampered payload accepted")
+	}
+	// The newest root expired: refused; an expired intermediate root is fine.
+	later := now.Add(366 * 24 * time.Hour)
+	if _, err := walkRootChain(chain, stateOf(roots[0], 0), "acct", later); err == nil {
+		t.Fatal("expired newest root accepted")
+	}
+	fresh, _ := signHandover(roots[3], roots[0], "acct", 4, later, time.Hour)
+	if got, err := walkRootChain(append(chain, fresh), stateOf(roots[0], 0), "acct", later); err != nil || got.Version != 4 {
+		t.Fatalf("expired intermediates: %+v %v", got, err)
+	}
+}
+
+func mustB64(t *testing.T, s string) string {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
