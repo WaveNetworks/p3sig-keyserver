@@ -10,3 +10,5 @@ require (
 )
 
 require github.com/google/go-tpm v0.9.8
+
+require filippo.io/mldsa v1.0.0 // indirect
