@@ -8,6 +8,8 @@ package main
 //	p3sig dongle unpair [--usb PATH]      (press the dongle button first)
 //	p3sig dongle rekey [--unlock-out NEW_PATH] [--new-host-key]   (task #2829,
 //	                  dongle_p3_rekey.go: new unlock key, same vault key)
+//	p3sig dongle flash --image merged.hex [--bench]   (task #2926, dongle_p3_flash.go)
+//	p3sig dongle bench                                 (board PQ timings + stack)
 //
 // Pairing (USB) hands the dongle this host's Noise static and a fresh 256-bit
 // unlock key, then saves the PAIRING RECORD (host Noise key, pinned dongle
@@ -390,6 +392,22 @@ func cmdDongleP3(sub string, f map[string]string) error {
 		}
 		fmt.Println("dongle unpaired; revoke its key with `p3sig policy revoke --device SHA256:…`")
 		return nil
+	case "flash":
+		if f["image"] == "" {
+			return errors.New("usage: p3sig dongle flash --image merged.hex [--bench]")
+		}
+		if err := p3DongleFlash(f["image"], 2*time.Minute); err != nil {
+			return err
+		}
+		if err := cmdDongleP3("status", f); err != nil {
+			return err
+		}
+		if f["bench"] == "true" {
+			return p3Bench()
+		}
+		return nil
+	case "bench":
+		return p3Bench()
 	}
-	return errors.New("usage: p3sig dongle add | pair --unlock-out PATH [--ble ADDR] [--usb PATH] [--import VAULTKEY] | status | unpair | rekey [--unlock-out NEW_PATH] [--new-host-key]")
+	return errors.New("usage: p3sig dongle add | pair --unlock-out PATH [--ble ADDR] [--usb PATH] [--import VAULTKEY] | status | unpair | rekey [--unlock-out NEW_PATH] [--new-host-key] | flash --image merged.hex [--bench] | bench")
 }

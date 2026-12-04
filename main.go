@@ -798,6 +798,8 @@ VAULT STICKS + DONGLE (setup in 3 commands; no VeraCrypt, no sudo, no ssh-agent)
                              Our own firmware: USB pairing, unlock key to PATH (phone/vault stick,
                              not this disk), vault Ed25519 key delegated. Then --with dongle signs
                              over BLE. p3sig dongle status | unpair (button press).
+  p3sig dongle flash --image merged.hex [--bench]   Update the dongle firmware (hold its button
+                             while plugging in); pairing kept. p3sig dongle bench: PQ op timings.
   p3sig dongle rekey [--unlock-out NEW_PATH] [--new-host-key]
                              Rotate the unlock key (and this host's pairing key) without
                              re-pairing: same vault key, no re-delegation. Press the button;
