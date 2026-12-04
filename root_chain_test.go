@@ -4,6 +4,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -128,4 +132,69 @@ func mustB64(t *testing.T, s string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// Agent end to end (task #2928): pinned to root A, the server rotates to root B
+// and serves the A->B handover. The agent follows it with no re-pin, keeps
+// accepting its original --root A afterwards, and refuses a chain to a root
+// that A did not hand over to.
+func TestAgentPullFollowsRootHandover(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not installed")
+	}
+	f := newPolicyFixture(t) // root A
+	pinA := f.rootFP
+	rootA := rootKey{SSH: f.root}
+	rootB := classicalRoot(t)
+	link, err := signHandover(rootA, rootB, "7", 1, f.now, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	underB := func(chain []signedHandover, root ssh.Signer) *SignedPolicy {
+		g := *f
+		g.root = root
+		sp := g.signed(t, f.chip, 5, f.caKey)
+		sp.RootChain = chain
+		sp.RootChainOrigin = &rootOrigin{Key: authorizedKey(f.root.PublicKey())}
+		return sp
+	}
+	var serve any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"results": serve})
+	}))
+	defer srv.Close()
+	_, mk, _ := ed25519.GenerateKey(rand.Reader)
+	out := t.TempDir()
+
+	// Before the handover: plain pull under A.
+	serve = f.signed(t, f.chip, 4, f.caKey)
+	if err := agentPullWith(srv.URL, "m1", mk, out, pinA, true); err != nil {
+		t.Fatal(err)
+	}
+	// Policy now issued under B, with the chain: followed, new pin stored.
+	serve = underB([]signedHandover{link}, rootB.SSH)
+	if err := agentPullWith(srv.URL, "m1", mk, out, pinA, true); err != nil {
+		t.Fatalf("handover not followed: %v", err)
+	}
+	st := loadPolicyState(out)
+	if st.RootFP != rootB.pin() || st.RootOrigin != pinA || st.RootVersion != 1 {
+		t.Fatalf("state after handover: %+v", st)
+	}
+	// The agent's unit still says --root A: fine, it maps to the walked pin.
+	if err := agentPullWith(srv.URL, "m1", mk, out, pinA, true); err != nil {
+		t.Fatalf("second pull with the original pin: %v", err)
+	}
+	// Rollback: a policy under A again (no chain) is refused now.
+	serve = f.signed(t, f.chip, 6, f.caKey)
+	if err := agentPullWith(srv.URL, "m1", mk, out, pinA, true); err == nil {
+		t.Fatal("policy under the old root accepted after the handover")
+	}
+
+	// A fresh agent pinned to A, served a chain A -> evil that A never signed.
+	evil := classicalRoot(t)
+	forged, _ := signHandover(evil, evil, "7", 1, f.now, 0)
+	serve = underB([]signedHandover{forged}, evil.SSH)
+	if err := agentPullWith(srv.URL, "m1", mk, t.TempDir(), pinA, true); err == nil {
+		t.Fatal("forged root chain accepted")
+	}
 }

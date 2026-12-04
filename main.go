@@ -266,8 +266,8 @@ func agentPullWith(apiBase, machine string, key ed25519.PrivateKey, outDir, root
 		return err
 	}
 	st := loadPolicyState(outDir)
-	if rootFP == "" {
-		rootFP = st.RootFP
+	if rootFP == "" || (st.RootOrigin != "" && rootFP == st.RootOrigin) {
+		rootFP = st.RootFP // after a signed root handover (task #2928) the walked pin
 	} else if st.RootFP != "" && st.RootFP != rootFP {
 		return fmt.Errorf("root %s differs from the pinned root %s — refusing (re-init deliberately to change roots)", rootFP, st.RootFP)
 	}
@@ -280,6 +280,12 @@ func agentPullWith(apiBase, machine string, key ed25519.PrivateKey, outDir, root
 		var sp SignedPolicy
 		err := pullInto(apiBase, "getSignedPolicy", machine, key, nil, &sp)
 		if err == nil && (sp.Policy.Payload != "" || sp.AccountPolicy != nil) {
+			// Signed root handover (task #2928): walk the served chain from our pin first.
+			var verr error
+			if rootFP, st, verr = followRootChain(&sp, rootFP, st, policyAccount(&sp), time.Now()); verr != nil {
+				reportPolicyStatus(apiBase, machine, key, "refused", verr.Error(), st)
+				return fmt.Errorf("signed policy REJECTED (root chain), old config kept: %w", verr)
+			}
 			p, verr := verifyPolicyAny(&sp, rootFP, machine, st, time.Now())
 			if verr != nil {
 				reportPolicyStatus(apiBase, machine, key, "refused", verr.Error(), st)

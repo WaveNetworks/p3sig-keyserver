@@ -94,6 +94,17 @@ type SignedPolicy struct {
 	Freshness       *signedBlob  `json:"freshness,omitempty"`
 	FreshnessSigner string       `json:"freshness_signer,omitempty"`
 	FreshnessChain  []signedBlob `json:"freshness_chain,omitempty"`
+
+	// Root handover chain (task #2928, root_chain.go). RootChainOrigin is the
+	// key of the root the chain starts from (version 0), checked against the
+	// pin of an agent that has not walked yet. Old agents ignore these fields.
+	RootChain       []signedHandover `json:"root_chain,omitempty"`
+	RootChainOrigin *rootOrigin      `json:"root_chain_origin,omitempty"`
+}
+
+type rootOrigin struct {
+	Key string `json:"key"`          // authorized_keys line
+	PQ  string `json:"pq,omitempty"` // base64 hybrid key, when the origin root is hybrid
 }
 
 type policyState struct {
@@ -102,6 +113,13 @@ type policyState struct {
 	RevocationsVersion int64  `json:"revocations_version"`
 	KRLExpires         int64  `json:"krl_expires"`
 	Format             string `json:"format,omitempty"` // "" = per-machine, "account" = account-wide (task #2631)
+
+	// Root handover (task #2928): RootFP is the CURRENT pin after walking the
+	// chain; RootOrigin the pin it was first given (--root keeps naming it).
+	RootOrigin  string `json:"root_origin,omitempty"`
+	RootVersion int64  `json:"root_version,omitempty"`
+	RootKey     string `json:"root_key,omitempty"`
+	RootPQ      string `json:"root_pq,omitempty"`
 }
 
 var errStaleKRL = errors.New("signed KRL has expired — keeping the last good config")
@@ -214,7 +232,8 @@ func verifySignedPolicy(sp *SignedPolicy, rootFP string, st policyState, now tim
 
 // nextState is the state to persist after p (and its revocation list) was applied.
 func nextState(sp *SignedPolicy, rootFP string, p *Policy, prev policyState) policyState {
-	st := policyState{RootFP: rootFP, Version: p.Version, KRLExpires: p.KRLExpires, RevocationsVersion: prev.RevocationsVersion, Format: prev.Format}
+	st := policyState{RootFP: rootFP, Version: p.Version, KRLExpires: p.KRLExpires, RevocationsVersion: prev.RevocationsVersion, Format: prev.Format,
+		RootOrigin: prev.RootOrigin, RootVersion: prev.RootVersion, RootKey: prev.RootKey, RootPQ: prev.RootPQ}
 	if sp.AccountPolicy != nil && sp.AccountPolicy.Payload != "" {
 		st.Format = formatAccount
 	}

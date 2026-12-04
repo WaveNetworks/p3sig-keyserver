@@ -227,3 +227,61 @@ func isLastAbove(rest []signedHandover, v int64) bool {
 	}
 	return true
 }
+
+// followRootChain applies a served root chain to the agent's state: it starts
+// from the root this agent last reached (or the served origin, checked against
+// the pin) and returns the pin to verify the policy under plus the updated
+// state. Without a chain it changes nothing.
+func followRootChain(sp *SignedPolicy, pin string, st policyState, account string, now time.Time) (string, policyState, error) {
+	if len(sp.RootChain) == 0 {
+		return pin, st, nil
+	}
+	base := rootState{Pin: pin, Key: st.RootKey, PQ: st.RootPQ, Version: st.RootVersion}
+	if st.RootKey == "" || st.RootFP != pin {
+		o := sp.RootChainOrigin
+		if o == nil {
+			return pin, st, errors.New("root chain served without its origin root")
+		}
+		k, err := parseKey(o.Key)
+		if err != nil {
+			return pin, st, fmt.Errorf("root chain origin: %w", err)
+		}
+		got := ssh.FingerprintSHA256(k)
+		if o.PQ != "" {
+			raw, err := base64.StdEncoding.DecodeString(o.PQ)
+			if err != nil || len(raw) != hybridPubLen {
+				return pin, st, errors.New("root chain origin: bad hybrid key")
+			}
+			got = rootPQFingerprint(raw)
+		}
+		if got != pin {
+			return pin, st, fmt.Errorf("root chain starts at %s, not the pinned root %s", got, pin)
+		}
+		base = rootState{Pin: pin, Key: o.Key, PQ: o.PQ, Version: 0}
+	}
+	reached, err := walkRootChain(sp.RootChain, base, account, now)
+	if err != nil {
+		return pin, st, err
+	}
+	if st.RootOrigin == "" {
+		st.RootOrigin = pin
+	}
+	st.RootFP, st.RootKey, st.RootPQ, st.RootVersion = reached.Pin, reached.Key, reached.PQ, reached.Version
+	return reached.Pin, st, nil
+}
+
+// policyAccount: the account the served policy names (read before its
+// signature is checked; a handover for another account still fails the walk,
+// and the policy itself is verified afterwards under the reached root).
+func policyAccount(sp *SignedPolicy) string {
+	b := sp.Policy
+	if sp.AccountPolicy != nil && sp.AccountPolicy.Payload != "" {
+		b = *sp.AccountPolicy
+	}
+	raw, _ := base64.StdEncoding.DecodeString(b.Payload)
+	var v struct {
+		Account string `json:"account"`
+	}
+	_ = json.Unmarshal(raw, &v)
+	return v.Account
+}
