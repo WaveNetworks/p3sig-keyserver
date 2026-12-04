@@ -2,15 +2,15 @@
 // #2628). The firmware (p3sig firmware/dongle/src/main.c) exposes one primary
 // service 7033fa00-5367-4e44-8f6e-676c65000001 with
 //
-//	…0002  rx: write — each write is ONE Noise message (≤ 244 bytes, ATT MTU 247)
-//	…0003  tx: notify — the dongle's reply to that write
+//	…0002  rx: write — one fragment of a Noise message (≤ 244 bytes, ATT MTU 247)
+//	…0003  tx: notify — fragments of the dongle's reply, after the last write
 //
 // and drops the link when it wipes the session (wrong key, tampered message).
 //
 // This is a minimal ATT client (Bluetooth Core Vol 3 Part F) over the LE
 // fixed ATT channel, so it needs no bluetoothd, D-Bus or extra module: MTU
 // exchange, service and characteristic discovery, CCCD subscribe, then
-// Write Request → Handle Value Notification per Exchange. The transport is a
+// Write Requests (one per fragment) → Handle Value Notifications per Exchange. The transport is a
 // packet conn (one ATT PDU per Send/Recv); on Linux that is an L2CAP
 // SOCK_SEQPACKET socket on CID 4 (dongle_ble_linux.go). The protocol is tested
 // in-process against a fake GATT server that wraps the firmware's own proto.c
@@ -167,7 +167,7 @@ func (l *bleLink) request(req []byte, rspOp byte) ([]byte, error) {
 func le16(v uint16) []byte { return []byte{byte(v), byte(v >> 8)} }
 
 func (l *bleLink) discover() error {
-	// MTU: a 244-byte Noise message needs ATT MTU 247.
+	// MTU: a 244-byte fragment needs ATT MTU 247.
 	r, err := l.request([]byte{attMTUReq, attWantMTU & 0xff, attWantMTU >> 8}, attMTURsp)
 	if err != nil {
 		return err
@@ -176,8 +176,8 @@ func (l *bleLink) discover() error {
 		return errors.New("dongle: short MTU response")
 	}
 	l.mtu = min(int(binary.LittleEndian.Uint16(r)), attWantMTU)
-	if l.mtu < p3MaxMsg+3 {
-		return fmt.Errorf("dongle: ATT MTU %d is below the %d a Noise message needs", l.mtu, p3MaxMsg+3)
+	if l.mtu < p3FragMTU+3 {
+		return fmt.Errorf("dongle: ATT MTU %d is below the %d a fragment needs", l.mtu, p3FragMTU+3)
 	}
 
 	// The p3sig service's handle range.
@@ -271,30 +271,31 @@ func (l *bleLink) discover() error {
 	return err
 }
 
-// Exchange writes one Noise message and returns the notified reply.
+// Exchange writes one Noise message as fragments (one Write Request each, so
+// ATT keeps them in order) and returns the reply reassembled from the notifies
+// the dongle sends after the last fragment (task #2926, frag.h).
 func (l *bleLink) Exchange(msg []byte) ([]byte, error) {
-	if len(msg) == 0 || len(msg) > l.mtu-3 {
-		return nil, fmt.Errorf("dongle: BLE message of %d bytes (1..%d)", len(msg), l.mtu-3)
-	}
 	l.notified = nil
-	req := append([]byte{attWriteReq}, le16(l.rx)...)
-	if _, err := l.request(append(req, msg...), attWriteRsp); err != nil {
-		return nil, err
-	}
-	for {
-		var p []byte
-		if len(l.notified) > 0 {
-			p, l.notified = l.notified[0], l.notified[1:]
-		} else {
-			var err error
-			if p, err = l.next(); err != nil {
-				return nil, err
+	return p3FragExchange(msg, func(f []byte) error {
+		req := append([]byte{attWriteReq}, le16(l.rx)...)
+		_, err := l.request(append(req, f...), attWriteRsp)
+		return err
+	}, func() ([]byte, error) {
+		for {
+			var p []byte
+			if len(l.notified) > 0 {
+				p, l.notified = l.notified[0], l.notified[1:]
+			} else {
+				var err error
+				if p, err = l.next(); err != nil {
+					return nil, err
+				}
+			}
+			if (p[0] == attNotify || p[0] == attIndicate) && len(p) >= 3 && binary.LittleEndian.Uint16(p[1:3]) == l.tx {
+				return append([]byte(nil), p[3:]...), nil
 			}
 		}
-		if (p[0] == attNotify || p[0] == attIndicate) && len(p) >= 3 && binary.LittleEndian.Uint16(p[1:3]) == l.tx {
-			return append([]byte(nil), p[3:]...), nil
-		}
-	}
+	})
 }
 
 func (l *bleLink) Close() error { return l.c.Close() }
@@ -324,7 +325,7 @@ func parseBLEAddr(s string) (addr [6]byte, random bool, err error) {
 }
 
 // OpenDongleBLE connects to the dongle at addr (see parseBLEAddr) and returns
-// a DongleLink whose Exchange is one GATT write answered by one notify.
+// a DongleLink whose Exchange is one Noise message each way, fragmented.
 func OpenDongleBLE(addr string) (DongleLink, io.Closer, error) {
 	a, random, err := parseBLEAddr(addr)
 	if err != nil {

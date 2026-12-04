@@ -52,7 +52,7 @@ func TestDongleP3SecretGet(t *testing.T) {
 	t.Setenv("P3SIG_DONGLE_UNLOCK", "")
 	p3OpenBLE = func(string) (DongleLink, io.Closer, error) {
 		d.do('C', nil)
-		return simLink{d, 'B'}, io.NopCloser(nil), nil
+		return simLink{d, 'b'}, io.NopCloser(nil), nil
 	}
 	defer func() { p3OpenBLE = OpenDongleBLE }()
 	p, err := p3Pair(simLink{d, 'U'}, "AA:BB:CC:DD:EE:FF", dir+"/phone/unlock.key", nil)
@@ -69,6 +69,14 @@ func TestDongleP3SecretGet(t *testing.T) {
 	}
 	other, _, _ := ed25519.GenerateKey(rand.Reader)
 	otherSeal, _ := sealForKey(`{"label":"db"}`, base64.StdEncoding.EncodeToString(other))
+	var xwPub []byte // the dongle's X-Wing key, read once the session is open
+	seal2 := func(s string) string {
+		b, err := SealV2(xwPub, []byte(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(b)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		ts, _ := strconv.ParseInt(r.Form.Get("ts"), 10, 64)
@@ -83,6 +91,7 @@ func TestDongleP3SecretGet(t *testing.T) {
 			{"encrypted_data": seal("not this"), "encrypted_meta": otherSeal},
 			{"encrypted_data": seal("wrong"), "encrypted_meta": seal(`{"label":"api"}`)},
 			{"encrypted_data": seal("s3cret-db"), "encrypted_meta": seal(`{"label":"db"}`)},
+			{"encrypted_data": seal2("s3cret-pq"), "encrypted_meta": seal2(`{"label":"pq"}`)},
 		}}})
 	}))
 	defer srv.Close()
@@ -95,10 +104,18 @@ func TestDongleP3SecretGet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if xwPub, _, err = s.PubKeys2(); err != nil {
+		t.Fatal(err)
+	}
 	v, err := dongleSecretFetch(s, ed, x, srv.URL, "db")
-	c.Close()
 	if err != nil || v != "s3cret-db" {
 		t.Fatalf("got %q, %v", v, err)
+	}
+	// Seal v2 (task #2926): the item opens through UNSEAL2 on the dongle.
+	v, err = dongleSecretFetch(s, ed, x, srv.URL, "pq")
+	c.Close()
+	if err != nil || v != "s3cret-pq" {
+		t.Fatalf("v2 item: got %q, %v", v, err)
 	}
 	if _, err := os.Stat(dir + "/cfg/vault.key"); err == nil {
 		t.Fatal("a vault key file appeared on the host")

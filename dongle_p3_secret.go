@@ -105,7 +105,7 @@ func dongleSecretFetch(s *DongleSession, ed ed25519.PublicKey, x [32]byte, apiBa
 		if it.Meta == "" {
 			continue
 		}
-		j, err := openSealedBoxShared(it.Meta, x, s.Unseal)
+		j, err := dongleOpenItem(s, it.Meta, x)
 		if err != nil {
 			continue
 		}
@@ -113,13 +113,27 @@ func dongleSecretFetch(s *DongleSession, ed ed25519.PublicKey, x [32]byte, apiBa
 		if json.Unmarshal(j, &m) != nil || m.Label != name {
 			continue
 		}
-		v, err := openSealedBoxShared(it.Enc, x, s.Unseal)
+		v, err := dongleOpenItem(s, it.Enc, x)
 		if err != nil {
 			return "", fmt.Errorf("unseal %q on the dongle: %w", name, err)
 		}
 		return string(v), nil
 	}
 	return "", fmt.Errorf("no secret named %q on this account", name)
+}
+
+// dongleOpenItem opens one sealed item on the dongle: seal v2 (X-Wing, task
+// #2926: UNSEAL2 returns the KEM secret only) or, until #2925 removes it, the
+// v1 crypto_box_seal (UNSEAL returns the X25519 secret only).
+func dongleOpenItem(s *DongleSession, b64 string, x [32]byte) ([]byte, error) {
+	if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+		if kem, _, err := SealV2KEMCiphertext(raw); err == nil && kem == kemXWing {
+			if pt, err := s.OpenSealV2(raw); err == nil {
+				return pt, nil
+			}
+		}
+	}
+	return openSealedBoxShared(b64, x, s.Unseal)
 }
 
 // withDongle: `--with dongle` on a command that can use it.

@@ -4,7 +4,7 @@ package main
 // the firmware's BT_GATT_SERVICE_DEFINE (a GAP service first, then the p3sig
 // service: decl, rx decl, rx value, tx decl, tx value, CCCD). The always-run
 // tests use an echo backend; with P3SIG_DONGLE_SIM set the backend is the
-// firmware's own proto.c, so pairing (USB) → Noise_KK session → sign/unseal all
+// firmware's own proto.c, so pairing (USB) → Noise_KKhfs session (fragments) → sign/unseal all
 // travel over real ATT PDUs.
 
 import (
@@ -51,10 +51,35 @@ func (p *pipeATT) Close() error {
 	return nil
 }
 
+// fragBackend takes one rx write (a fragment) and returns the notifies.
+type fragBackend interface {
+	frag(f []byte) ([][]byte, error)
+}
+
+// wholeMsg reassembles fragments for a backend that answers whole messages.
+type wholeMsg struct {
+	link DongleLink
+	r    p3Reassembly
+}
+
+func (w *wholeMsg) frag(f []byte) ([][]byte, error) {
+	done, err := w.r.push(f)
+	if err != nil || !done {
+		return nil, err
+	}
+	msg := w.r.buf
+	w.r = p3Reassembly{}
+	reply, err := w.link.Exchange(msg)
+	if err != nil {
+		return nil, err
+	}
+	return p3Fragments(reply), nil
+}
+
 // fakeGATT serves the firmware's attribute table; backend answers rx writes.
 // notifyFirst sends the notification before the write response (allowed by
 // ATT ordering on a real link because the firmware replies from a work queue).
-func fakeGATT(t *testing.T, backend DongleLink, notifyFirst bool) attConn {
+func fakeGATT(t *testing.T, backend fragBackend, notifyFirst bool) attConn {
 	closed := make(chan struct{})
 	cli := &pipeATT{in: make(chan []byte, 8), out: make(chan []byte, 8), closed: closed}
 	srv := &pipeATT{in: cli.out, out: cli.in, closed: closed}
@@ -110,7 +135,7 @@ func fakeGATT(t *testing.T, backend DongleLink, notifyFirst bool) attConn {
 					subscribed = p[3] == 1
 					srv.Send([]byte{attWriteRsp})
 				case h == rxVal && subscribed:
-					reply, err := backend.Exchange(p[3:])
+					frags, err := backend.frag(p[3:])
 					if errors.Is(err, ErrDongleDropped) {
 						return // the dongle drops the link
 					}
@@ -118,13 +143,14 @@ func fakeGATT(t *testing.T, backend DongleLink, notifyFirst bool) attConn {
 						t.Errorf("backend: %v", err)
 						return
 					}
-					n := append(append([]byte{attNotify}, le16(txVal)...), reply...)
+					if !notifyFirst {
+						srv.Send([]byte{attWriteRsp})
+					}
+					for _, f := range frags {
+						srv.Send(append(append([]byte{attNotify}, le16(txVal)...), f...))
+					}
 					if notifyFirst {
-						srv.Send(n)
 						srv.Send([]byte{attWriteRsp})
-					} else {
-						srv.Send([]byte{attWriteRsp})
-						srv.Send(n)
 					}
 				default:
 					srv.Send([]byte{attErrorRsp, p[0], p[1], p[2], 0x03})
@@ -146,27 +172,27 @@ func (e echoLink) Exchange(m []byte) ([]byte, error) {
 
 func TestDongleBLEDiscoveryAndExchange(t *testing.T) {
 	for _, nf := range []bool{false, true} {
-		l, err := newBLELink(fakeGATT(t, echoLink{}, nf), 2*time.Second)
+		l, err := newBLELink(fakeGATT(t, &wholeMsg{link: echoLink{}}, nf), 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if l.rx != 0x12 || l.tx != 0x14 || l.cccd != 0x15 || l.mtu != 247 {
 			t.Fatalf("discovery: rx %x tx %x cccd %x mtu %d", l.rx, l.tx, l.cccd, l.mtu)
 		}
-		msg := bytes.Repeat([]byte{7}, p3MaxMsg)
+		msg := bytes.Repeat([]byte{7}, p3MaxMsg-3) // 6 fragments each way
 		r, err := l.Exchange(msg)
 		if err != nil || !bytes.Equal(r, append([]byte("re:"), msg...)) {
 			t.Fatalf("exchange (notifyFirst=%v): %v", nf, err)
 		}
 		if _, err := l.Exchange(make([]byte, p3MaxMsg+1)); err == nil {
-			t.Fatal("over-MTU write accepted")
+			t.Fatal("over-size Noise message accepted")
 		}
 		l.Close()
 	}
 }
 
 func TestDongleBLEDropped(t *testing.T) {
-	l, err := newBLELink(fakeGATT(t, echoLink{drop: true}, false), 2*time.Second)
+	l, err := newBLELink(fakeGATT(t, &wholeMsg{link: echoLink{drop: true}}, false), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +217,7 @@ func TestParseBLEAddr(t *testing.T) {
 }
 
 // The firmware's proto.c behind real ATT PDUs: pair over USB, then the whole
-// Noise_KK session over GATT.
+// Noise_KKhfs session over GATT, every message as fragments (task #2926).
 func TestDongleBLEWithFirmwareProto(t *testing.T) {
 	d := startSim(t)
 	usb := simLink{d, 'U'}
@@ -201,7 +227,7 @@ func TestDongleBLEWithFirmwareProto(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.do('C', nil)
-	l, err := newBLELink(fakeGATT(t, simLink{d, 'B'}, true), 5*time.Second)
+	l, err := newBLELink(fakeGATT(t, d, true), 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,5 +252,6 @@ func TestDongleBLEWithFirmwareProto(t *testing.T) {
 	if err != nil || !bytes.Equal(got[:], want) {
 		t.Fatalf("unseal over GATT: %v", err)
 	}
+	checkDongleV2(t, s)
 	l.Close()
 }

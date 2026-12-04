@@ -5,7 +5,7 @@
 // A zero-length reply means the dongle refused to parse the request.
 //
 // Only pairing, INFO and UNPAIR travel over USB; every vault operation goes
-// over BLE behind Noise_KK (dongle_p3.go).
+// over BLE behind Noise_KKhfs (dongle_p3.go).
 package main
 
 import (

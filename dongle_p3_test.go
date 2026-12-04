@@ -44,6 +44,10 @@ func (d *simDongle) do(kind byte, msg []byte) (byte, []byte, error) {
 	if _, err := d.in.Write(append(h, msg...)); err != nil {
 		return 0, nil, err
 	}
+	return d.record()
+}
+
+func (d *simDongle) record() (byte, []byte, error) {
 	var r [3]byte
 	if _, err := io.ReadFull(d.out, r[:]); err != nil {
 		return 0, nil, err
@@ -53,12 +57,46 @@ func (d *simDongle) do(kind byte, msg []byte) (byte, []byte, error) {
 	return r[0], b, err
 }
 
+// frag is one BLE write of one fragment, as the radio sees it ('b'): the
+// notifies the dongle sends back (none until the message's last fragment).
+func (d *simDongle) frag(f []byte) ([][]byte, error) {
+	res, b, err := d.do('b', f)
+	var out [][]byte
+	for ; err == nil && res == 3; res, b, err = d.record() {
+		out = append(out, b)
+	}
+	switch {
+	case err != nil:
+		return nil, err
+	case res == 1:
+		return nil, ErrDongleDropped
+	}
+	return out, nil
+}
+
+// simLink: 'U' USB frames, 'B' whole Noise messages, 'b' the same messages as
+// BLE fragments through p3FragExchange (what the radio path does).
 type simLink struct {
 	d    *simDongle
 	kind byte
 }
 
 func (l simLink) Exchange(m []byte) ([]byte, error) {
+	if l.kind == 'b' {
+		var q [][]byte
+		return p3FragExchange(m, func(f []byte) error {
+			n, err := l.d.frag(f)
+			q = append(q, n...)
+			return err
+		}, func() ([]byte, error) {
+			if len(q) == 0 {
+				return nil, errors.New("sim: no reply fragment")
+			}
+			f := q[0]
+			q = q[1:]
+			return f, nil
+		})
+	}
 	res, b, err := l.d.do(l.kind, m)
 	if err == nil && res == 1 {
 		err = ErrDongleDropped
@@ -242,5 +280,160 @@ func TestDongleP3WithDongle(t *testing.T) {
 	os.Remove(dir + "/phone/unlock.key")
 	if _, err := loadDongleSigner(""); err == nil {
 		t.Fatal("signed without the unlock key")
+	}
+}
+
+// checkDongleV2 runs the post-quantum ops (task #2926) on an unlocked session:
+// PUBKEYS2 parses, a seal v2 item to the dongle's X-Wing key opens through
+// UNSEAL2, a SIGN2 over a multi-piece policy verifies, flips are refused.
+// Returns the dongle's X-Wing and hybrid public keys.
+func checkDongleV2(t *testing.T, s *DongleSession) (xw, hy []byte) {
+	t.Helper()
+	xw, hy, err := s.PubKeys2()
+	if err != nil || len(xw) != xwingPubLen || len(hy) != hybridPubLen {
+		t.Fatalf("PUBKEYS2: %v", err)
+	}
+	secret := []byte("db password, post-quantum")
+	blob, err := SealV2(xw, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.OpenSealV2(blob)
+	if err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("UNSEAL2 + OpenV2WithSecret: %q %v", got, err)
+	}
+	blob[len(blob)-1] ^= 1
+	if _, err := s.OpenSealV2(blob); err == nil {
+		t.Fatal("tampered seal v2 opened")
+	}
+	if _, err := s.Unseal2(make([]byte, xwingCtLen-1)); err == nil {
+		t.Fatal("short X-Wing ciphertext accepted")
+	}
+	policy := bytes.Repeat([]byte("p3sig policy v2 line\n"), 380) // ~8 KiB, 7 pieces
+	sig, err := s.Sign2(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyHybrid(hy, policy, sig); err != nil {
+		t.Fatalf("dongle SIGN2 does not verify: %v", err)
+	}
+	policy[0] ^= 1
+	if VerifyHybrid(hy, policy, sig) == nil {
+		t.Fatal("hybrid signature verified a different message")
+	}
+	if _, err := s.Sign2(make([]byte, p3SignMax+1)); err == nil {
+		t.Fatal("over-size SIGN2 accepted")
+	}
+	return xw, hy
+}
+
+// The v2 ops over BLE fragments ('b', what the radio carries), on an imported
+// vault seed: the dongle's PQ keys are the §3 derivation Go makes from the same
+// seed, and the v2 refusals (locked, tamper, unpaired host) carry over.
+func TestDongleP3V2Fragments(t *testing.T) {
+	d := startSim(t)
+	usb, ble := simLink{d, 'U'}, simLink{d, 'b'}
+	hostSK, unlock, seed := rand32(t), rand32(t), rand32(t)
+	p, err := DonglePair(usb, hostSK, unlock, &seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xs, _ := DerivePQSeeds(seed[:])
+	xk, _ := NewXWingKey(xs)
+	hs, _ := NewHybridSigner(seed[:])
+
+	d.do('C', nil)
+	s, err := OpenDongleSession(ble, hostSK, p.DongleStatic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PubKeys2(); !p3IsStatus(err, 1) {
+		t.Fatalf("PUBKEYS2 while locked: %v", err)
+	}
+	if _, err := s.Sign2([]byte("x")); !p3IsStatus(err, 1) {
+		t.Fatalf("SIGN2 while locked: %v", err)
+	}
+	if err := s.Unlock(unlock); err != nil {
+		t.Fatal(err)
+	}
+	xw, hy := checkDongleV2(t, s)
+	if !bytes.Equal(xw, xk.PublicKey()) || !bytes.Equal(hy, hs.PublicKey()) {
+		t.Fatal("dongle PQ keys differ from the Go §3 derivation of the same seed")
+	}
+	// A seal Go makes for the vault opens on the dongle; the dongle's secret = Go's.
+	blob, _ := SealV2(xk.PublicKey(), []byte("v"))
+	_, ct, _ := SealV2KEMCiphertext(blob)
+	ss, err := s.Unseal2(ct)
+	want, _ := xk.Decapsulate(ct)
+	if err != nil || !bytes.Equal(ss, want) {
+		t.Fatalf("UNSEAL2 != Go X-Wing decaps: %v", err)
+	}
+
+	// The flash record still holds no seed (nor the derived PQ seeds).
+	_, dump, _ := d.do('F', nil)
+	ms, _ := DerivePQSeeds(seed[:])
+	if len(dump) == 0 || bytes.Contains(dump, seed[:]) || bytes.Contains(dump, ms) || bytes.Contains(dump, unlock[:]) {
+		t.Fatal("flash dump leaks a secret (or is empty)")
+	}
+
+	// LOCK wipes the PQ keys with the vault.
+	if err := s.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Unseal2(ct); !p3IsStatus(err, 1) {
+		t.Fatalf("UNSEAL2 after LOCK: %v", err)
+	}
+
+	// Replay: a recorded request fragment-stream sent again is refused (nonce moved on).
+	m := s.noise.tx.seal(nil, []byte{p3OpLock})
+	if _, err := ble.Exchange(m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ble.Exchange(m); !errors.Is(err, ErrDongleDropped) {
+		t.Fatalf("replayed message: want dropped link, got %v", err)
+	}
+
+	// A fragment out of order drops the link too.
+	d.do('C', nil)
+	if _, err := OpenDongleSession(ble, hostSK, p.DongleStatic); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.frag([]byte{1, 0}); !errors.Is(err, ErrDongleDropped) {
+		t.Fatalf("out-of-order fragment: want dropped link, got %v", err)
+	}
+
+	// An unpaired host cannot finish the KKhfs handshake.
+	d.do('C', nil)
+	if _, err := OpenDongleSession(ble, rand32(t), p.DongleStatic); err == nil {
+		t.Fatal("unpaired host completed the handshake")
+	}
+}
+
+func TestP3Fragments(t *testing.T) {
+	for _, n := range []int{1, p3FragData - 1, p3FragData, p3FragData + 1, 1232, 1152, p3MaxMsg} {
+		msg := make([]byte, n)
+		rand.Read(msg)
+		fs := p3Fragments(msg)
+		var r p3Reassembly
+		for i, f := range fs {
+			if len(f) > p3FragMTU {
+				t.Fatalf("%d: fragment of %d bytes", n, len(f))
+			}
+			done, err := r.push(f)
+			if err != nil || done != (i == len(fs)-1) {
+				t.Fatalf("%d: fragment %d: %v %v", n, i, done, err)
+			}
+		}
+		if !bytes.Equal(r.buf, msg) {
+			t.Fatalf("%d: reassembled differs", n)
+		}
+	}
+	var r p3Reassembly
+	if _, err := r.push([]byte{0, 1, 2}); err == nil {
+		t.Fatal("short middle fragment accepted")
+	}
+	r = p3Reassembly{}
+	if _, err := r.push([]byte{1 | p3FragLast, 1}); err == nil {
+		t.Fatal("out-of-order fragment accepted")
 	}
 }

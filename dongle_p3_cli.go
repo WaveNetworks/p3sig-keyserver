@@ -18,7 +18,7 @@ package main
 // same `p3sig policy delegate` flow as the OpenSK key, so agents accept what it
 // signs unchanged (it is an ordinary ssh-ed25519 key).
 //
-// Once a record exists, `--with dongle` signs on it over BLE (Noise_KK, unlock,
+// Once a record exists, `--with dongle` signs on it over BLE (Noise_KKhfs, unlock,
 // Ed25519 in pieces); without one it falls back to the FIDO2/OpenSK path.
 
 import (
@@ -32,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -198,7 +199,7 @@ func (d *p3Signer) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
 	return &ssh.Signature{Format: ssh.KeyAlgoED25519, Blob: sig}, nil
 }
 
-// openP3Session: BLE connect, Noise_KK with the pinned statics, unlock with
+// openP3Session: BLE connect, Noise_KKhfs with the pinned statics, unlock with
 // the share from the record's unlock path (or $P3SIG_DONGLE_UNLOCK), check the
 // dongle still holds the paired vault key.
 func openP3Session(rec *p3Record) (*DongleSession, ed25519.PublicKey, [32]byte, io.Closer, error) {
@@ -249,7 +250,7 @@ func readUnlockKey(path string) (k [32]byte, err error) {
 	return b64to32(string(ub), "unlock key")
 }
 
-// openP3SessionKeys: BLE connect, Noise_KK as hostSK, UNLOCK with unlock, and
+// openP3SessionKeys: BLE connect, Noise_KKhfs as hostSK, UNLOCK with unlock, and
 // check the dongle still holds the paired vault key.
 func openP3SessionKeys(rec *p3Record, hostSK, unlock [32]byte) (*DongleSession, ed25519.PublicKey, [32]byte, io.Closer, error) {
 	var x [32]byte
@@ -341,13 +342,28 @@ func cmdDongleP3(sub string, f map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("no pairing record: %w", err)
 		}
-		_, ed, _, c, err := openP3Session(rec)
+		s, ed, _, c, err := openP3Session(rec)
 		if err != nil {
 			return err
 		}
-		c.Close()
+		defer c.Close()
 		pub, _ := ssh.NewPublicKey(ed)
 		fmt.Printf("dongle %s: paired, unlocks, vault key %s\n", rec.BLE, ssh.FingerprintSHA256(pub))
+		// Post-quantum (task #2926): the keys derived on the dongle, and one SIGN2
+		// self-check so this line is a measurement, not a claim.
+		_, hy, err := s.PubKeys2()
+		if err != nil {
+			return fmt.Errorf("post-quantum keys: %w (firmware older than #2926? reflash it)", err)
+		}
+		msg := []byte("p3sig dongle status " + time.Now().UTC().Format(time.RFC3339))
+		sig, err := s.Sign2(msg)
+		if err == nil {
+			err = VerifyHybrid(hy, msg, sig)
+		}
+		if err != nil {
+			return fmt.Errorf("post-quantum SIGN2 self-check failed: %w", err)
+		}
+		fmt.Printf("post-quantum: X-Wing + ML-DSA-65 on the dongle, hybrid key %s, SIGN2 verifies\n", rootPQFingerprint(hy))
 		return nil
 	case "rekey":
 		ed, path, err := p3Rekey(f["unlock-out"], f["new-host-key"] == "true", p3WaitPress)
