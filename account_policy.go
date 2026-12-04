@@ -135,6 +135,9 @@ func verifyAccountPolicy(sp *SignedPolicy, rootFP, machine string, st policyStat
 	if err := openSignedBlob(signer, ctxAccountPolicy, *sp.AccountPolicy, &ap); err != nil {
 		return nil, fmt.Errorf("account policy: %w", err)
 	}
+	if err := policyPQ(sp, rootFP, ctxAccountPolicy, *sp.AccountPolicy); err != nil {
+		return nil, fmt.Errorf("account policy: %w", err)
+	}
 	if !accounts[ap.Account] {
 		return nil, fmt.Errorf("device %s is not delegated for account %q", signerFP, ap.Account)
 	}
@@ -156,6 +159,13 @@ func verifyAccountPolicy(sp *SignedPolicy, rootFP, machine string, st policyStat
 	var why error
 	if sp.Freshness != nil {
 		exp, ferr := verifyFreshness(sp, root, revoked, &ap, now)
+		if ferr == nil {
+			if fpq, _, perr := pinnedRootPQ(sp, rootFP); perr != nil {
+				ferr = perr
+			} else {
+				ferr = checkChainPQ(fpq, ctxFreshnessDelegation, sp.FreshnessChain, "freshness delegation")
+			}
+		}
 		if ferr != nil {
 			why = ferr
 		} else if exp > p.KRLExpires {
@@ -228,11 +238,15 @@ func verifyRootAndRevocations(sp *SignedPolicy, rootFP string, st policyState) (
 	if rootFP == "" {
 		return nil, nil, errors.New("no root fingerprint pinned (p3sig agent pull --root SHA256:…)")
 	}
+	rootPQ, edFP, err := pinnedRootPQ(sp, rootFP)
+	if err != nil {
+		return nil, nil, err
+	}
 	root, err := parseKey(sp.RootKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("root key: %w", err)
 	}
-	if got := ssh.FingerprintSHA256(root); got != rootFP {
+	if got := ssh.FingerprintSHA256(root); got != edFP {
 		return nil, nil, fmt.Errorf("root key %s is not the pinned root %s", got, rootFP)
 	}
 	revoked := map[string]bool{}
@@ -240,6 +254,11 @@ func verifyRootAndRevocations(sp *SignedPolicy, rootFP string, st policyState) (
 		var r Revocations
 		if err := openSignedBlob(root, ctxRevocations, *sp.Revocations, &r); err != nil {
 			return nil, nil, fmt.Errorf("revocations: %w", err)
+		}
+		if rootPQ != nil {
+			if err := checkVaultHybrid(rootPQ, ctxRevocations, *sp.Revocations); err != nil {
+				return nil, nil, fmt.Errorf("revocations: %w", err)
+			}
 		}
 		if r.Version < st.RevocationsVersion {
 			return nil, nil, fmt.Errorf("revocation list v%d is older than v%d already seen (replay)", r.Version, st.RevocationsVersion)

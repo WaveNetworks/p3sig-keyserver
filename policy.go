@@ -76,6 +76,8 @@ type Policy struct {
 type signedBlob struct {
 	Payload string `json:"payload"`
 	Sig     string `json:"sig"`
+	// HybridSig: the vault's §4.4 hybrid co-signature (policy_pq.go). Required under a P3PQ root pin.
+	HybridSig string `json:"hybrid_sig,omitempty"`
 }
 
 // SignedPolicy is what getSignedPolicy returns.
@@ -84,7 +86,8 @@ type SignedPolicy struct {
 	Chain       []signedBlob `json:"chain"`
 	Revocations *signedBlob  `json:"revocations,omitempty"`
 	Policy      signedBlob   `json:"policy"`
-	Signer      string       `json:"signer"` // device key that signed Policy (or AccountPolicy)
+	Signer      string       `json:"signer"`                // device key that signed Policy (or AccountPolicy)
+	RootPQKey   string       `json:"root_pq_key,omitempty"` // base64 hybrid vault key (Ed25519 ‖ ML-DSA-65); checked against a P3PQ pin
 
 	// Account-wide format (task #2631). Old agents ignore these fields.
 	AccountPolicy   *signedBlob  `json:"account_policy,omitempty"`
@@ -187,6 +190,9 @@ func verifySignedPolicy(sp *SignedPolicy, rootFP string, st policyState, now tim
 
 	var p Policy
 	if err := openSignedBlob(signer, ctxPolicy, sp.Policy, &p); err != nil {
+		return nil, fmt.Errorf("policy: %w", err)
+	}
+	if err := policyPQ(sp, rootFP, ctxPolicy, sp.Policy); err != nil {
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	if !accounts[p.Account] {
