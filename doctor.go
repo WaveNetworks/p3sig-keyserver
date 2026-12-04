@@ -368,6 +368,13 @@ func runDoctor(in doctorInput) doctorReport {
 		default:
 			r.add("policy", "WARN", "policy root "+st.RootFP+" is not on any plugged stick", "plug in the stick that holds the root ("+st.RootFP+") and run doctor again")
 		}
+		// Policy format v2 (task #2925): a post-quantum root is what machines should pin.
+		if st.RootFP != "" && st.RootPQPin == "" {
+			r.add("policy", "WARN", "policy root "+st.RootFP+" is classical (no post-quantum key published)",
+				"with the root stick plugged in: `p3sig policy root --root-key usb` (publishes its hybrid key), then re-sign and re-pin machines with the P3PQ pin")
+		} else if st.RootPQPin != "" {
+			r.add("policy", "PASS", "policy root is post-quantum: "+st.RootPQPin, "")
+		}
 		now := in.Now.Unix()
 		for _, d := range st.Delegations {
 			label := firstNonEmpty(d.Label, "-")
@@ -456,13 +463,13 @@ func runDoctor(in doctorInput) doctorReport {
 			switch {
 			case m.Agent == nil:
 				r.add("machines", "WARN", name+": signed policy exists but its agent never reported a pull (not pinned to the root yet?)",
-					"on "+name+": `p3sig agent pull --root "+st.RootFP+"`")
+					"on "+name+": `p3sig agent pull --root "+firstNonEmpty(st.RootPQPin, st.RootFP)+"`")
 			case status == "applied":
 				r.add("machines", "PASS", fmt.Sprintf("%s: pinned to the root, last applied a signed policy %s", name, firstNonEmpty(reported, "?")), "")
 			default:
 				detail, _ := m.Agent["detail"].(string)
 				r.add("machines", "FAIL", fmt.Sprintf("%s: agent %s the policy (%s) at %s", name, firstNonEmpty(status, "?"), detail, firstNonEmpty(reported, "?")),
-					"re-sign the policy (`p3sig policy sign --with dongle`), then on "+name+": `p3sig agent pull --root "+st.RootFP+"`")
+					"re-sign the policy (`p3sig policy sign --with dongle`), then on "+name+": `p3sig agent pull --root "+firstNonEmpty(st.RootPQPin, st.RootFP)+"`")
 			}
 		}
 	}

@@ -49,7 +49,7 @@ type accountDiff struct {
 // policySignAccount fetches the account (or group) draft, shows it with the diff
 // since the last signed version, and signs exactly what was reviewed: one
 // signature for every machine. Returns 0 when declined.
-func policySignAccount(call policyCall, dev ssh.Signer, group string, hours int, review func(AccountPolicy, accountDiff) bool) (int64, error) {
+func policySignAccount(call policyCall, dev ssh.Signer, vault *HybridSigner, group string, hours int, review func(AccountPolicy, accountDiff) bool) (int64, error) {
 	var d struct {
 		Policy json.RawMessage `json:"policy"`
 		Diff   json.RawMessage `json:"diff"`
@@ -88,8 +88,18 @@ func policySignAccount(call policyCall, dev ssh.Signer, group string, hours int,
 	if err != nil {
 		return 0, err
 	}
-	return p.Version, call("accountPolicyPut", url.Values{"kind": {"account_policy"}, "payload": {b.Payload}, "sig": {b.Sig},
-		"signer": {authorizedKey(dev.PublicKey())}}, nil)
+	pin, err := rootPQPinOf(call)
+	if err != nil {
+		return 0, err
+	}
+	if err := pqCosign(pin, vault, &b, ctxAccountPolicy); err != nil {
+		return 0, err
+	}
+	form := url.Values{"kind": {"account_policy"}, "payload": {b.Payload}, "sig": {b.Sig}, "signer": {authorizedKey(dev.PublicKey())}}
+	if b.HybridSig != "" {
+		form.Set("hybrid_sig", b.HybridSig)
+	}
+	return p.Version, call("accountPolicyPut", form, nil)
 }
 
 // describeAccountPolicy: what the owner reviews before the ONE signature.
@@ -160,7 +170,7 @@ func keyFP(line string) string {
 }
 
 // policyFreshnessDelegate: the root lets key vouch for freshness of this account's policies.
-func policyFreshnessDelegate(call policyCall, root ssh.Signer, keyLine, label string, expires int64, now time.Time) (string, error) {
+func policyFreshnessDelegate(call policyCall, root ssh.Signer, vault *HybridSigner, keyLine, label string, expires int64, now time.Time) (string, error) {
 	st, err := rootStatus(call, root)
 	if err != nil {
 		return "", err
@@ -173,7 +183,14 @@ func policyFreshnessDelegate(call policyCall, root ssh.Signer, keyLine, label st
 	if err != nil {
 		return "", err
 	}
-	return ssh.FingerprintSHA256(k), call("accountPolicyPut", url.Values{"kind": {"freshness_delegation"}, "payload": {b.Payload}, "sig": {b.Sig}}, nil)
+	if err := pqCosign(st.RootPQPin, vault, &b, ctxFreshnessDelegation); err != nil {
+		return "", err
+	}
+	form := url.Values{"kind": {"freshness_delegation"}, "payload": {b.Payload}, "sig": {b.Sig}}
+	if b.HybridSig != "" {
+		form.Set("hybrid_sig", b.HybridSig)
+	}
+	return ssh.FingerprintSHA256(k), call("accountPolicyPut", form, nil)
 }
 
 // refreshState: what the refresher has already vouched for (its own floor).
@@ -325,7 +342,7 @@ func cmdPolicyRefresh(f map[string]string) error {
 }
 
 // cmdPolicySignAccount: `p3sig policy sign` without --machine/--all.
-func cmdPolicySignAccount(call policyCall, dev ssh.Signer, f map[string]string) error {
+func cmdPolicySignAccount(call policyCall, dev ssh.Signer, vault *HybridSigner, f map[string]string) error {
 	hours := 72
 	if h := firstNonEmpty(f["expires-hours"], f["krl-hours"]); h != "" {
 		var err error
@@ -334,7 +351,7 @@ func cmdPolicySignAccount(call policyCall, dev ssh.Signer, f map[string]string) 
 		}
 	}
 	in := bufio.NewReader(os.Stdin)
-	v, err := policySignAccount(call, dev, f["group"], hours, func(p AccountPolicy, d accountDiff) bool {
+	v, err := policySignAccount(call, dev, vault, f["group"], hours, func(p AccountPolicy, d accountDiff) bool {
 		fmt.Print(describeAccountPolicy(p, d))
 		return f["yes"] == "true" || confirm(in, "Sign this account policy (one signature for every machine above)?")
 	})

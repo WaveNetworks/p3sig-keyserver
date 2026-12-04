@@ -49,6 +49,7 @@ type policyCall func(action string, extra url.Values, v any) error
 type policyStatus struct {
 	Account     string `json:"account"`
 	RootFP      string `json:"root_fp"`
+	RootPQPin   string `json:"root_pq_pin"` // P3PQ:… once the root is post-quantum (task #2925)
 	Delegations []struct {
 		DeviceFP string `json:"device_fp"`
 		Label    string `json:"label"`
@@ -103,11 +104,21 @@ func cmdPolicy(sub string, f map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("--root-key (the root key from the safe): %w", err)
 		}
+		vault, err := loadVaultHybrid(f["root-key"]) // the hybrid co-signer (task #2925); nil for agent/dongle roots
+		if err != nil {
+			return err
+		}
 		switch sub {
 		case "root":
-			fp, err := policySetRoot(call, root)
+			fp, pin, err := policySetRoot(call, root, vault)
 			if err != nil {
 				return err
+			}
+			if pin != "" {
+				fmt.Printf("policy root set: %s (post-quantum: %s)\nPin it on every machine:  p3sig agent pull --root %s\n"+
+					"and compare it with the P3PQ fingerprint on the web app's SSH Access page.\n"+
+					"Re-sign what was signed before the root became post-quantum (delegate, revoke, freshness-delegate, sign).\n", fp, pin, pin)
+				return nil
 			}
 			fmt.Printf("policy root set: %s\nPin it on every machine:  p3sig agent pull --root %s\n"+
 				"and compare it with the fingerprint on the web app's SSH Access page.\n", fp, fp)
@@ -121,7 +132,7 @@ func cmdPolicy(sub string, f map[string]string) error {
 			if err != nil {
 				return err
 			}
-			fp, err := policyFreshnessDelegate(call, root, k, firstNonEmpty(f["label"], "freshness"), exp, time.Now())
+			fp, err := policyFreshnessDelegate(call, root, vault, k, firstNonEmpty(f["label"], "freshness"), exp, time.Now())
 			if err != nil {
 				return err
 			}
@@ -137,7 +148,7 @@ func cmdPolicy(sub string, f map[string]string) error {
 			if err != nil {
 				return err
 			}
-			fp, err := policyDelegate(call, root, dev, f["label"], exp, time.Now())
+			fp, err := policyDelegate(call, root, vault, dev, f["label"], exp, time.Now())
 			if err != nil {
 				return err
 			}
@@ -148,7 +159,7 @@ func cmdPolicy(sub string, f map[string]string) error {
 			if err != nil {
 				return err
 			}
-			v, err := policyRevoke(call, root, fp)
+			v, err := policyRevoke(call, root, vault, fp)
 			if err != nil {
 				return err
 			}
@@ -160,6 +171,9 @@ func cmdPolicy(sub string, f map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("--with (key file or agent[:SHA256:…]): %w", err)
 		}
+		// Under a post-quantum root the policy also carries the vault's hybrid
+		// co-signature: --root-key, else the account's vault key (task #2925).
+		vault := firstVaultHybrid(f["root-key"], keyPath)
 		hours := 72
 		if h := f["krl-hours"]; h != "" {
 			if hours, err = strconv.Atoi(h); err != nil || hours < 1 {
@@ -179,7 +193,7 @@ func cmdPolicy(sub string, f map[string]string) error {
 			machines = append(machines, f["machine"])
 		} else {
 			// Default (task #2631): ONE signature for the whole account (or --group).
-			return cmdPolicySignAccount(call, dev, f)
+			return cmdPolicySignAccount(call, dev, vault, f)
 		}
 		in := bufio.NewReader(os.Stdin)
 		review := func(machine string, p Policy) bool {
@@ -187,7 +201,7 @@ func cmdPolicy(sub string, f map[string]string) error {
 			return f["yes"] == "true" || confirm(in, "Sign this policy?")
 		}
 		for _, m := range machines {
-			v, err := policySign(call, dev, m, hours, review)
+			v, err := policySign(call, dev, vault, m, hours, review)
 			if err != nil {
 				return fmt.Errorf("machine %s: %w", m, err)
 			}
@@ -202,17 +216,37 @@ func cmdPolicy(sub string, f map[string]string) error {
 
 // ─── the operations (testable: call + signers in, results out) ───────────────
 
-func policySetRoot(call policyCall, root ssh.Signer) (string, error) {
+// policySetRoot publishes the root; with a hybrid vault key whose Ed25519 half
+// is the root it also publishes root_pq_key and returns the P3PQ pin.
+func policySetRoot(call policyCall, root ssh.Signer, vault *HybridSigner) (string, string, error) {
 	var r struct {
-		RootFP string `json:"root_fp"`
+		RootFP    string `json:"root_fp"`
+		RootPQPin string `json:"root_pq_pin"`
 	}
-	if err := call("policySetRoot", url.Values{"root_key": {authorizedKey(root.PublicKey())}}, &r); err != nil {
-		return "", err
+	form := url.Values{"root_key": {authorizedKey(root.PublicKey())}}
+	want := ""
+	if vault != nil {
+		cp, ok := root.PublicKey().(ssh.CryptoPublicKey)
+		edPub, isEd := ed25519.PublicKey(nil), false
+		if ok {
+			edPub, isEd = cp.CryptoPublicKey().(ed25519.PublicKey)
+		}
+		if !isEd || hybridMatchesRoot(vault, edPub) != nil {
+			return "", "", errors.New("the hybrid vault key does not belong to this root key")
+		}
+		form.Set("root_pq_key", base64.StdEncoding.EncodeToString(vault.PublicKey()))
+		want = rootPQFingerprint(vault.PublicKey())
 	}
-	if want := ssh.FingerprintSHA256(root.PublicKey()); r.RootFP != want {
-		return "", fmt.Errorf("server reports root %s, not this key %s", r.RootFP, want)
+	if err := call("policySetRoot", form, &r); err != nil {
+		return "", "", err
 	}
-	return r.RootFP, nil
+	if fp := ssh.FingerprintSHA256(root.PublicKey()); r.RootFP != fp {
+		return "", "", fmt.Errorf("server reports root %s, not this key %s", r.RootFP, fp)
+	}
+	if want != "" && r.RootPQPin != want {
+		return "", "", fmt.Errorf("server reports post-quantum root %q, not this vault key %s", r.RootPQPin, want)
+	}
+	return r.RootFP, r.RootPQPin, nil
 }
 
 // rootStatus fetches the status and checks root really is the account's root.
@@ -241,7 +275,7 @@ func putBlob(call policyCall, kind string, b signedBlob, extra url.Values) error
 	return call("policyPutBlob", form, nil)
 }
 
-func policyDelegate(call policyCall, root ssh.Signer, deviceLine, label string, expires int64, now time.Time) (string, error) {
+func policyDelegate(call policyCall, root ssh.Signer, vault *HybridSigner, deviceLine, label string, expires int64, now time.Time) (string, error) {
 	st, err := rootStatus(call, root)
 	if err != nil {
 		return "", err
@@ -254,10 +288,13 @@ func policyDelegate(call policyCall, root ssh.Signer, deviceLine, label string, 
 	if err != nil {
 		return "", err
 	}
+	if err := pqCosign(st.RootPQPin, vault, &b, ctxDelegation); err != nil {
+		return "", err
+	}
 	return ssh.FingerprintSHA256(dk), putBlob(call, "delegation", b, nil)
 }
 
-func policyRevoke(call policyCall, root ssh.Signer, fp string) (int64, error) {
+func policyRevoke(call policyCall, root ssh.Signer, vault *HybridSigner, fp string) (int64, error) {
 	st, err := rootStatus(call, root)
 	if err != nil {
 		return 0, err
@@ -277,13 +314,16 @@ func policyRevoke(call policyCall, root ssh.Signer, fp string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := pqCosign(st.RootPQPin, vault, &b, ctxRevocations); err != nil {
+		return 0, err
+	}
 	return r.Version, putBlob(call, "revocations", b, nil)
 }
 
 // policySign fetches the server's draft for machine, shows it to review, and signs
 // exactly what was reviewed. The draft is decoded strictly into Policy, so the
 // server can't slip in a field the reviewer didn't see. Returns 0 when declined.
-func policySign(call policyCall, dev ssh.Signer, machine string, krlHours int, review func(string, Policy) bool) (int64, error) {
+func policySign(call policyCall, dev ssh.Signer, vault *HybridSigner, machine string, krlHours int, review func(string, Policy) bool) (int64, error) {
 	var d struct {
 		Policy json.RawMessage `json:"policy"`
 	}
@@ -307,6 +347,13 @@ func policySign(call policyCall, dev ssh.Signer, machine string, krlHours int, r
 	}
 	b, err := signPolicy(dev, p)
 	if err != nil {
+		return 0, err
+	}
+	pin, err := rootPQPinOf(call)
+	if err != nil {
+		return 0, err
+	}
+	if err := pqCosign(pin, vault, &b, ctxPolicy); err != nil {
 		return 0, err
 	}
 	err = putBlob(call, "policy", b, url.Values{"machine_id": {machine}, "signer": {authorizedKey(dev.PublicKey())}})

@@ -373,10 +373,17 @@ func usbRegister(f map[string]string, key ed25519.PrivateKey) error {
 	fp := ssh.FingerprintSHA256(signer.PublicKey())
 	switch {
 	case st.RootFP == "":
-		if fp, err = policySetRoot(call, signer); err != nil {
+		// A new root is post-quantum from the start (task #2925): the hybrid key is
+		// derived from the same seed, so the stick needs no new backup material.
+		vault, err := NewHybridSigner(key.Seed())
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Policy root published: %s\nPin it on every machine:  p3sig agent pull --root %s\n", fp, fp)
+		fp, pin, err := policySetRoot(call, signer, vault)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Policy root published: %s (post-quantum %s)\nPin it on every machine:  p3sig agent pull --root %s\n", fp, pin, pin)
 	case st.RootFP == fp:
 		fmt.Printf("Policy root already published: %s\n", fp)
 	default:

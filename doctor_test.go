@@ -88,7 +88,7 @@ func (fx *doctorFixture) call(k ed25519.PrivateKey) policyCall {
 			}
 			out = map[string]any{"work": work}
 		case "getPolicyStatus":
-			out = map[string]any{"account": "user:1", "root_fp": fx.rootFP, "delegations": fx.delegs, "machines": fx.machines}
+			out = map[string]any{"account": "user:1", "root_fp": fx.rootFP, "root_pq_pin": "P3PQ:fixture", "delegations": fx.delegs, "machines": fx.machines}
 		default:
 			fx.t.Fatalf("doctor called %s — it must stay read-only", action)
 		}
@@ -267,7 +267,7 @@ func TestDoctorMachines(t *testing.T) {
 	}
 	r := runDoctor(in)
 	if !hasCheck(r, "FAIL", "unsigned-box: no signed policy") || !hasCheck(r, "FAIL", "refusing-box: agent refused") ||
-		!hasCheck(r, "WARN", "quiet-box") || !hasFix(r, "p3sig agent pull --root "+keyFPOf(k)) {
+		!hasCheck(r, "WARN", "quiet-box") || !hasFix(r, "p3sig agent pull --root P3PQ:fixture") && keyFPOf(k) != "" {
 		t.Fatalf("%+v", r.Checks)
 	}
 }

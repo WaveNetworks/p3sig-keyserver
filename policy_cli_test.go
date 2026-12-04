@@ -24,6 +24,7 @@ import (
 // holds no signing key, and assembles getSignedPolicy from what was stored.
 type fakePolicyServer struct {
 	rootKey     string
+	rootPQ      string                // base64 hybrid vault key once the root is post-quantum (task #2925)
 	delegations map[string]signedBlob // device fp → blob
 	revocations *signedBlob
 	revVersion  int64
@@ -50,12 +51,28 @@ func (s *fakePolicyServer) call(action string, f url.Values, v any) error {
 			return errors.New("a different root is already set")
 		}
 		s.rootKey = authorizedKey(k)
-		out = map[string]string{"root_fp": ssh.FingerprintSHA256(k)}
+		r := map[string]string{"root_fp": ssh.FingerprintSHA256(k)}
+		if pq := f.Get("root_pq_key"); pq != "" {
+			raw, err := base64.StdEncoding.DecodeString(pq)
+			if err != nil || len(raw) != hybridPubLen || !ed25519.PublicKey(raw[:32]).Equal(k.(ssh.CryptoPublicKey).CryptoPublicKey()) {
+				return errors.New("root_pq_key: Ed25519 half must be root_key")
+			}
+			s.rootPQ = pq
+		}
+		if s.rootPQ != "" {
+			raw, _ := base64.StdEncoding.DecodeString(s.rootPQ)
+			r["root_pq_pin"] = rootPQFingerprint(raw)
+		}
+		out = r
 	case "getPolicyStatus":
 		st := map[string]any{"account": "user:1", "revocations_version": s.revVersion, "root_fp": ""}
 		if s.rootKey != "" {
 			k, _ := parseKey(s.rootKey)
 			st["root_fp"] = ssh.FingerprintSHA256(k)
+		}
+		if s.rootPQ != "" {
+			raw, _ := base64.StdEncoding.DecodeString(s.rootPQ)
+			st["root_pq_pin"] = rootPQFingerprint(raw)
 		}
 		var ds []map[string]any
 		for fp := range s.delegations {
@@ -69,9 +86,16 @@ func (s *fakePolicyServer) call(action string, f url.Values, v any) error {
 		st["machines"] = []map[string]any{{"machine_id": "m1", "name": "web"}}
 		out = st
 	case "policyPutBlob":
-		b := signedBlob{Payload: f.Get("payload"), Sig: f.Get("sig")}
+		b := signedBlob{Payload: f.Get("payload"), Sig: f.Get("sig"), HybridSig: f.Get("hybrid_sig")}
 		raw, _ := base64.StdEncoding.DecodeString(b.Payload)
 		root, _ := parseKey(s.rootKey)
+		if s.rootPQ != "" { // like p3sig policyPutBlob: a PQ root requires the vault co-signature
+			pq, _ := base64.StdEncoding.DecodeString(s.rootPQ)
+			ctx := map[string]string{"delegation": ctxDelegation, "revocations": ctxRevocations, "policy": ctxPolicy}[f.Get("kind")]
+			if err := checkVaultHybrid(pq, ctx, b); err != nil {
+				return err
+			}
+		}
 		switch f.Get("kind") {
 		case "delegation":
 			var d Delegation
@@ -112,7 +136,7 @@ func (s *fakePolicyServer) call(action string, f url.Values, v any) error {
 }
 
 func (s *fakePolicyServer) served(machine string) *SignedPolicy {
-	sp := &SignedPolicy{RootKey: s.rootKey, Revocations: s.revocations, Policy: s.policy[machine], Signer: s.signer[machine]}
+	sp := &SignedPolicy{RootKey: s.rootKey, RootPQKey: s.rootPQ, Revocations: s.revocations, Policy: s.policy[machine], Signer: s.signer[machine]}
 	for _, b := range s.delegations {
 		sp.Chain = append(sp.Chain, b)
 	}
@@ -164,7 +188,7 @@ func TestPolicyCLIFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp, err := policySetRoot(srv.call, root)
+	fp, _, err := policySetRoot(srv.call, root, nil)
 	if err != nil || fp != ssh.FingerprintSHA256(root.PublicKey()) {
 		t.Fatalf("set root: %v %s", err, fp)
 	}
@@ -173,11 +197,11 @@ func TestPolicyCLIFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policyDelegate(srv.call, root, chipLine, "chip", 0, time.Now()); err != nil {
+	if _, err := policyDelegate(srv.call, root, nil, chipLine, "chip", 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	// A key that is not the root can't delegate.
-	if _, err := policyDelegate(srv.call, newSigner(t, false), chipLine, "x", 0, time.Now()); err == nil {
+	if _, err := policyDelegate(srv.call, newSigner(t, false), nil, chipLine, "x", 0, time.Now()); err == nil {
 		t.Fatal("non-root delegated")
 	}
 
@@ -191,7 +215,7 @@ func TestPolicyCLIFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reviewed string
-	v, err := policySign(srv.call, chip, "m1", 72, func(m string, p Policy) bool { reviewed = describePolicy(m, p); return true })
+	v, err := policySign(srv.call, chip, nil, "m1", 72, func(m string, p Policy) bool { reviewed = describePolicy(m, p); return true })
 	if err != nil || v != srv.draft.Version {
 		t.Fatalf("sign: %v v%d", err, v)
 	}
@@ -205,23 +229,23 @@ func TestPolicyCLIFlow(t *testing.T) {
 
 	// Declined review → nothing stored.
 	srv.draft.Version++
-	if v, _ := policySign(srv.call, chip, "m1", 72, func(string, Policy) bool { return false }); v != 0 {
+	if v, _ := policySign(srv.call, chip, nil, "m1", 72, func(string, Policy) bool { return false }); v != 0 {
 		t.Fatal("declined review still signed")
 	}
 
 	// Draft with a field the reviewer can't see → refused before signing.
 	srv.draftExtra = `"authorized_keys":"evil"`
-	if _, err := policySign(srv.call, chip, "m1", 72, func(string, Policy) bool { return true }); err == nil {
+	if _, err := policySign(srv.call, chip, nil, "m1", 72, func(string, Policy) bool { return true }); err == nil {
 		t.Fatal("signed a draft with an unknown field")
 	}
 	srv.draftExtra = ""
 
 	// Revoke the chip: the root signs v1 of the list; the agent then refuses the chip.
 	chipFP, _ := deviceFingerprint(chipLine)
-	if rv, err := policyRevoke(srv.call, root, chipFP); err != nil || rv != 1 {
+	if rv, err := policyRevoke(srv.call, root, nil, chipFP); err != nil || rv != 1 {
 		t.Fatalf("revoke: %v v%d", err, rv)
 	}
-	if _, err := policySign(srv.call, chip, "m1", 72, func(string, Policy) bool { return true }); err != nil {
+	if _, err := policySign(srv.call, chip, nil, "m1", 72, func(string, Policy) bool { return true }); err != nil {
 		t.Fatal(err) // the fake server stores it; the agent is the one that must refuse
 	}
 	if _, err := verifySignedPolicy(srv.served("m1"), fp, policyState{}, time.Now()); err == nil || !strings.Contains(err.Error(), "revoked") {

@@ -29,13 +29,15 @@ func TestPolicySignAccountOneSignatureServesN(t *testing.T) {
 		case "accountPolicyPut":
 			put = form
 			return nil
+		case "getPolicyStatus": // classical root: no hybrid co-signature (task #2925)
+			return json.Unmarshal([]byte(`{"account":"user:1"}`), v)
 		}
 		return errors.New("unexpected " + action)
 	}
 	signs := 0
 	counting := &countingSigner{Signer: f.dongle, n: &signs}
 	var shown accountDiff
-	v, err := policySignAccount(call, counting, "", 72, func(_ AccountPolicy, d accountDiff) bool { shown = d; return true })
+	v, err := policySignAccount(call, counting, nil, "", 72, func(_ AccountPolicy, d accountDiff) bool { shown = d; return true })
 	if err != nil || v != f.ap.Version || signs != 1 {
 		t.Fatalf("v=%d err=%v signatures=%d (want exactly 1)", v, err, signs)
 	}
@@ -51,12 +53,12 @@ func TestPolicySignAccountOneSignatureServesN(t *testing.T) {
 	}
 	// declined → nothing uploaded
 	put = nil
-	if v, err := policySignAccount(call, f.dongle, "", 72, func(AccountPolicy, accountDiff) bool { return false }); v != 0 || err != nil || put != nil {
+	if v, err := policySignAccount(call, f.dongle, nil, "", 72, func(AccountPolicy, accountDiff) bool { return false }); v != 0 || err != nil || put != nil {
 		t.Fatalf("declined sign uploaded: v=%d err=%v", v, err)
 	}
 	// a field the reviewer can't see is refused
 	extra = `"sneaky":1`
-	if _, err := policySignAccount(call, f.dongle, "", 72, func(AccountPolicy, accountDiff) bool { return true }); err == nil {
+	if _, err := policySignAccount(call, f.dongle, nil, "", 72, func(AccountPolicy, accountDiff) bool { return true }); err == nil {
 		t.Fatal("draft with unknown field was signed")
 	}
 }
