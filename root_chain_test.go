@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -196,5 +197,75 @@ func TestAgentPullFollowsRootHandover(t *testing.T) {
 	serve = underB([]signedHandover{forged}, evil.SSH)
 	if err := agentPullWith(srv.URL, "m1", mk, t.TempDir(), pinA, true); err == nil {
 		t.Fatal("forged root chain accepted")
+	}
+}
+
+// TestZZEmitRootChainServerFixture writes the fixture the PHP server checks its
+// policyRootHandover verification against (p3sig tests/root_handover_server_test.php):
+//
+//	P3SIG_ROOT_CHAIN_FIXTURE=../p3sig/tests/fixtures/root_chain_server.json go test -run TestZZEmitRootChainServerFixture
+//
+// roots[0] classical (today's root) -> roots[1] hybrid -> roots[2] hybrid, plus
+// links the server must refuse: old root only (new root's sigs swapped for a
+// stranger's), a classical root handing over without the new hybrid co-sig,
+// a hybrid old root without its hybrid sig, and a link signed by a stranger.
+func TestZZEmitRootChainServerFixture(t *testing.T) {
+	out := os.Getenv("P3SIG_ROOT_CHAIN_FIXTURE")
+	if out == "" {
+		t.Skip("set P3SIG_ROOT_CHAIN_FIXTURE to write the PHP fixture")
+	}
+	now := time.Now()
+	ttl := 10 * 365 * 24 * time.Hour
+	roots := []rootKey{classicalRoot(t), hybridRoot(t), hybridRoot(t)}
+	stranger := hybridRoot(t)
+	type root struct {
+		Key string `json:"key"`
+		PQ  string `json:"pq,omitempty"`
+		Pin string `json:"pin"`
+	}
+	var rs []root
+	for _, r := range roots {
+		st := stateOf(r, 0)
+		rs = append(rs, root{st.Key, st.PQ, st.Pin})
+	}
+	var chain []signedHandover
+	for v := 1; v < len(roots); v++ {
+		l, err := signHandover(roots[v-1], roots[v], "user:1", int64(v), now, ttl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, l)
+	}
+	// Forgeries, each against the v0 -> v1 or v1 -> v2 step.
+	byStranger, _ := signHandover(stranger, roots[1], "user:1", 1, now, ttl) // prev_pin is the stranger's
+	byStrangerAsV0 := byStranger
+	{ // same payload as the real v1 link, but the old signature is the stranger's
+		x, _ := signHandover(roots[0], roots[1], "user:1", 1, now, ttl)
+		y, _ := signHandover(stranger, roots[1], "user:1", 1, now, ttl)
+		x.OldSig = y.OldSig
+		byStrangerAsV0 = x
+	}
+	noNewSig := chain[0]
+	noNewSig.NewSig = ""
+	noNewHybrid := chain[0]
+	noNewHybrid.NewHybrid = ""
+	noOldHybrid := chain[1]
+	noOldHybrid.OldHybrid = ""
+	otherAccount, _ := signHandover(roots[0], roots[1], "user:2", 1, now, ttl)
+	expired, _ := signHandover(roots[0], roots[1], "user:1", 1, now.Add(-2*time.Hour), time.Hour)
+	j, _ := json.MarshalIndent(map[string]any{
+		"account": "user:1", "roots": rs, "chain": chain,
+		"forged": map[string]signedHandover{
+			"stranger_prev":    byStranger,
+			"stranger_old_sig": byStrangerAsV0,
+			"no_new_sig":       noNewSig,
+			"no_new_hybrid":    noNewHybrid,
+			"no_old_hybrid_v2": noOldHybrid,
+			"other_account":    otherAccount,
+			"expired":          expired,
+		},
+	}, "", " ")
+	if err := os.WriteFile(out, j, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
