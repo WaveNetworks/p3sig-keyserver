@@ -232,6 +232,9 @@ func rootStatus(call policyCall, root ssh.Signer) (policyStatus, error) {
 
 func putBlob(call policyCall, kind string, b signedBlob, extra url.Values) error {
 	form := url.Values{"kind": {kind}, "payload": {b.Payload}, "sig": {b.Sig}}
+	if b.HybridSig != "" {
+		form.Set("hybrid_sig", b.HybridSig) // vault co-signature, policy format v2 (policy_pq.go)
+	}
 	for k, v := range extra {
 		form[k] = v
 	}

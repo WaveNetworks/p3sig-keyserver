@@ -4,8 +4,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -128,5 +131,69 @@ func TestPolicyPQ_AccountPolicy(t *testing.T) {
 	}
 	if _, err := verifyAccountPolicy(sp, v.pin, "m1", policyState{}, f.now); err != nil && strings.Contains(err.Error(), "hybrid") {
 		t.Fatalf("hybrid account policy refused on the hybrid check: %v", err)
+	}
+}
+
+// TestZZEmitPQServerFixture writes the fixture the PHP server test checks its
+// hybrid_sig / root_pq_key handling against (p3sig tests/policy_pq_server_test.php):
+//
+//	P3SIG_PQ_SERVER_FIXTURE=../p3sig/tests/fixtures/policy_pq_server.json go test -run TestZZEmitPQServerFixture
+func TestZZEmitPQServerFixture(t *testing.T) {
+	out := os.Getenv("P3SIG_PQ_SERVER_FIXTURE")
+	if out == "" {
+		t.Skip("set P3SIG_PQ_SERVER_FIXTURE to write the PHP fixture")
+	}
+	v, other := newPQVault(t), newPQVault(t)
+	_, devPriv, _ := ed25519.GenerateKey(rand.Reader)
+	dev, err := ssh.NewSignerFromKey(devPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type blob struct {
+		Kind      string `json:"kind"`
+		Ctx       string `json:"ctx"`
+		Payload   string `json:"payload"`
+		Sig       string `json:"sig"`
+		HybridSig string `json:"hybrid_sig"`
+		OtherSig  string `json:"other_vault_hybrid_sig"` // a valid hybrid sig by a DIFFERENT vault: must be refused
+	}
+	var blobs []blob
+	add := func(kind, ctx string, b signedBlob, err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := b
+		if err := cosignVault(&b, ctx, v.hybrid); err != nil {
+			t.Fatal(err)
+		}
+		if err := cosignVault(&o, ctx, other.hybrid); err != nil {
+			t.Fatal(err)
+		}
+		blobs = append(blobs, blob{kind, ctx, b.Payload, b.Sig, b.HybridSig, o.HybridSig})
+	}
+	now := time.Now().Unix()
+	b, err := signDelegation(v.ssh, Delegation{Account: "user:1", DeviceKey: authorizedKey(dev.PublicKey()), Label: "fixture", Issued: now})
+	add("delegation", ctxDelegation, b, err)
+	b, err = signRevocations(v.ssh, Revocations{Account: "user:1", Version: 1, Revoked: []string{}})
+	add("revocations", ctxRevocations, b, err)
+	b, err = signPolicy(dev, Policy{Account: "user:1", Version: 1})
+	add("policy", ctxPolicy, b, err)
+	b, err = signFreshnessDelegation(v.ssh, FreshnessDelegation{Account: "user:1", Key: authorizedKey(dev.PublicKey()), Label: "fixture", Issued: now})
+	add("freshness_delegation", ctxFreshnessDelegation, b, err)
+	b, err = signAccountPolicy(dev, AccountPolicy{Account: "user:1", Version: 1, Expires: now + 86400})
+	add("account_policy", ctxAccountPolicy, b, err)
+	otherEd, _ := ssh.NewPublicKey(ed25519.PublicKey(other.hybrid.PublicKey()[:32]))
+	fx := map[string]any{
+		"root_key":          authorizedKey(v.ssh.PublicKey()),
+		"root_pq_key":       base64.StdEncoding.EncodeToString(v.hybrid.PublicKey()),
+		"root_pq_pin":       v.pin,
+		"other_root_key":    authorizedKey(otherEd),
+		"other_root_pq_key": base64.StdEncoding.EncodeToString(other.hybrid.PublicKey()),
+		"device_key":        authorizedKey(dev.PublicKey()),
+		"blobs":             blobs,
+	}
+	j, _ := json.MarshalIndent(fx, "", " ")
+	if err := os.WriteFile(out, append(j, '\n'), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
