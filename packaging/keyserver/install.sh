@@ -37,7 +37,12 @@ EOF
     umask "$old_umask"
 fi
 
-POINT=$(runuser -u p3sig-ks -- env P3SIG_TPM_DIR=/var/lib/p3sig-keyserver/tpm \
+# HOME must be the service user's: init writes the chip-sealed ML-KEM seed to
+# $HOME/.p3sig/keyserver-<label>.mlkem and `serve` (systemd, HOME=/var/lib/p3sig-keyserver)
+# reads it from there. runuser keeps root's HOME, which would hide it from the service.
+# Output = the hybrid public key ek_M ‖ P-256 point (1249 bytes, base64): seal to it.
+POINT=$(runuser -u p3sig-ks -- env HOME=/var/lib/p3sig-keyserver \
+    P3SIG_TPM_DIR=/var/lib/p3sig-keyserver/tpm \
     /usr/local/bin/p3sig keyserver init --label keyserver)
 echo "$POINT" > /etc/p3sig/keyserver.pub
 chmod 0644 /etc/p3sig/keyserver.pub
