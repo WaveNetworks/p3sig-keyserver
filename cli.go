@@ -494,8 +494,6 @@ func userRequest(apiBase, action, keyPath string, extra url.Values, v any) error
 func userRequestKey(apiBase, action string, key ed25519.PrivateKey, extra url.Values, v any) error {
 	pub := base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(pub+"|"+ts)))
-
 	form := url.Values{}
 	for k, vals := range extra {
 		form[k] = vals
@@ -503,7 +501,9 @@ func userRequestKey(apiBase, action string, key ed25519.PrivateKey, extra url.Va
 	form.Set("action", action)
 	form.Set("pubkey", pub)
 	form.Set("ts", ts)
-	form.Set("signature", sig)
+	if err := setRequestSigs(form, key, []byte(pub+"|"+ts)); err != nil {
+		return err
+	}
 	return postForm(apiBase, form, v)
 }
 
