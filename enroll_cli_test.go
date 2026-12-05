@@ -36,6 +36,14 @@ func fakeEnrollServer(t *testing.T, token string) (*httptest.Server, *int) {
 			w.Write([]byte(`{"error":"Proof of possession failed (signature or clock)."}`))
 			return
 		}
+		// Same check as p3sig_pq_keys_check: the halves are signed by this key's hybrid.
+		kem, _ := base64.StdEncoding.DecodeString(r.Form.Get("kem_public_key"))
+		spk, _ := base64.StdEncoding.DecodeString(r.Form.Get("sig_pq_public_key"))
+		proof, _ := base64.StdEncoding.DecodeString(r.Form.Get("pq_proof"))
+		if len(kem) != 1216 || VerifyHybrid(append(append([]byte{}, pk...), spk...), pqKeysMessage(pk, kem, spk), proof) != nil {
+			w.Write([]byte(`{"error":"Post-quantum keys refused."}`))
+			return
+		}
 		id, already := byKey[pub]
 		if !already {
 			uses++
@@ -44,7 +52,7 @@ func fakeEnrollServer(t *testing.T, token string) (*httptest.Server, *int) {
 		}
 		out, _ := json.Marshal(map[string]any{"results": map[string]any{"machine": map[string]any{
 			"machine_id": id, "name": r.Form.Get("hostname"), "org_id": "O1",
-			"labels": []string{"env=prod", r.Form.Get("labels")}, "approval": "waiting", "already_enrolled": already,
+			"labels": []string{"env=prod", r.Form.Get("labels")}, "approval": "waiting", "already_enrolled": already, "pq": 1,
 		}}})
 		w.Write(out)
 	}))

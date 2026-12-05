@@ -34,6 +34,7 @@ type enrolledMachine struct {
 	Labels          []string `json:"labels"`
 	Approval        string   `json:"approval"`
 	AlreadyEnrolled bool     `json:"already_enrolled"`
+	PQ              int      `json:"pq"`
 }
 
 func enrollTokenFrom(f map[string]string) (string, error) {
@@ -100,6 +101,15 @@ func cmdInitToken(f map[string]string) error {
 	form.Set("ts", strconv.FormatInt(ts, 10))
 	form.Set("signature", enrollSign(key, token, pub, ts))
 	form.Set("hostname", host)
+	// Post-quantum halves of the same seed (task #2925, §5.1): the machine key is pq=1 from
+	// enrollment, so the first grant an admin approves is already seal v2 to it.
+	kem, spk, proof, err := pqKeysFor(key)
+	if err != nil {
+		return fmt.Errorf("derive post-quantum keys: %w", err)
+	}
+	form.Set("kem_public_key", kem)
+	form.Set("sig_pq_public_key", spk)
+	form.Set("pq_proof", proof)
 	if l := f["labels"]; l != "" && l != "true" {
 		form.Set("labels", l)
 	}
