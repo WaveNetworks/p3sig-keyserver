@@ -23,6 +23,9 @@ package main
 //
 // Response: {"sealed": b64 crypto_box_seal(bundle key, reply)}.
 //
+// Post-quantum (pq_keyserver.go): `init` also makes a chip-sealed ML-KEM-768 key and
+// prints the hybrid public key; wraps sealed to it are device wrap v2 (scheme 0x03).
+//
 // "why" (optional, unsigned, telemetry only) is the app's reason for asking: "cold" (its
 // memory copy was gone: a reboot or a first start — the real dependency on this server),
 // "refresh" (routine, after refresh_after), "retry"; with "-cli" when a CLI/cron process
@@ -30,8 +33,8 @@ package main
 // counts them per app and day.
 
 import (
-	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -163,7 +166,18 @@ func cmdKeyserverInit(f map[string]string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(base64.StdEncoding.EncodeToString(point))
+	// Post-quantum (§4.2): a local ML-KEM-768 seed sealed by this chip. Seal to the
+	// hybrid key printed below; the bare P-256 point is classical only.
+	path, err := ksMLKEMPath(label)
+	if err != nil {
+		return err
+	}
+	dk, err := ksLoadMLKEM(path, point, func(peer []byte) ([]byte, error) { return ks.Agree(label, peer) }, true)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ML-KEM-768 key sealed by the chip: %s\nhybrid public key (give this to `keyserver seal --pub`):\n", path)
+	fmt.Println(base64.StdEncoding.EncodeToString(ksHybridPub(dk, point)))
 	return nil
 }
 
@@ -179,6 +193,7 @@ type keyServer struct {
 	evMu  sync.Mutex             // serialises appends to events_file
 	now   func() time.Time
 	agree func(label string, peer []byte) ([]byte, error)
+	mlkem *mlkem.DecapsulationKey768 // chip-sealed local ML-KEM key (nil = classical only)
 }
 
 func cmdKeyserverServe(f map[string]string) error {
@@ -194,14 +209,27 @@ func cmdKeyserverServe(f map[string]string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := ks.CreateAgreementKey(cfg.Label); err != nil {
+	point, err := ks.CreateAgreementKey(cfg.Label)
+	if err != nil {
 		return fmt.Errorf("chip key %q: %w (run: p3sig keyserver init)", cfg.Label, err)
+	}
+	mlPath, err := ksMLKEMPath(cfg.Label)
+	if err != nil {
+		return err
+	}
+	dk, err := ksLoadMLKEM(mlPath, point, func(peer []byte) ([]byte, error) { return ks.Agree(cfg.Label, peer) }, false)
+	if err != nil {
+		return err
+	}
+	if dk == nil {
+		log.Printf("keyserver: WARNING no ML-KEM key (%s): classical wraps only; run `p3sig keyserver init` and re-seal bundles to the hybrid key", mlPath)
 	}
 	addr := f["listen"]
 	if addr == "" {
 		addr = ksDefaultAddr
 	}
 	s := newKeyServer(cfg, ks)
+	s.mlkem = dk
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
@@ -498,7 +526,7 @@ func (s *keyServer) unwrap(req ksRequest, ip string) ([]byte, error) {
 	}
 
 	s.chip.Lock()
-	bundleKey, err := UnwrapECDH(wrap, func(eph []byte) ([]byte, error) { return s.agree(s.cfg().Label, eph) })
+	bundleKey, err := ksUnwrapAny(wrap, s.mlkem, func(eph []byte) ([]byte, error) { return s.agree(s.cfg().Label, eph) })
 	s.chip.Unlock()
 	if err != nil {
 		return nil, ksRefusal{http.StatusForbidden, "wrap does not open with this key server's chip: " + err.Error()}
@@ -572,15 +600,15 @@ func sealKSBundle(values []byte, points [][]byte) (*ksBundle, error) {
 	defer zero(key)
 	b := &ksBundle{V: 1, Wraps: map[string]string{}}
 	for _, p := range points {
-		pub, err := ecdh.P256().NewPublicKey(p)
-		if err != nil {
-			return nil, fmt.Errorf("key server point: %w", err)
-		}
-		w, err := WrapECDH(key, pub)
+		point, ek, err := ksSplitPub(p)
 		if err != nil {
 			return nil, err
 		}
-		b.Wraps[ksServerID(p)] = base64.StdEncoding.EncodeToString(w)
+		w, err := ksWrapFor(key, point, ek)
+		if err != nil {
+			return nil, err
+		}
+		b.Wraps[ksServerID(point)] = base64.StdEncoding.EncodeToString(w)
 	}
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
