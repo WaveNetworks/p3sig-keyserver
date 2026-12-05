@@ -46,17 +46,30 @@ func cmdOrgCreate(f map[string]string) error {
 		return err
 	}
 
-	orgPub, wrappedForOwner, orgPriv, err := createOrgVault(ownerPub)
+	// Seal the owner's wrap v2 when the owner key is post-quantum (publish is idempotent;
+	// a server that refuses it leaves the key classical and the wrap a sealed box).
+	ownerKem := ""
+	if _, err := publishPqKeys(apiBase, key); err == nil {
+		ownerKem, _ = kemPublicKeyB64(key)
+	}
+	orgPub, wrappedForOwner, orgPriv, err := createOrgVault(ownerPub, ownerKem)
 	if err != nil {
 		return err
 	}
 	defer zero(orgPriv)
+	orgKem, orgSig, orgProof, err := pqKeysFor(orgPriv)
+	if err != nil {
+		return err
+	}
 
 	extra := url.Values{}
 	extra.Set("name", name)
 	extra.Set("org_public_key", orgPub)
 	extra.Set("wrapped_org_key", wrappedForOwner)
 	extra.Set("owner_key_id", ownerKeyID)
+	extra.Set("org_kem_public_key", orgKem)
+	extra.Set("org_sig_pq_public_key", orgSig)
+	extra.Set("org_pq_proof", orgProof)
 	var res struct {
 		OrgID string `json:"org_id"`
 	}
@@ -373,6 +386,9 @@ func cmdOrgRotate(f map[string]string) error {
 	wraps, _ := json.Marshal(rot.Wraps)
 	extra := url.Values{}
 	extra.Set("new_org_public_key", rot.NewOrgPub)
+	extra.Set("new_org_kem_public_key", rot.NewOrgKem)
+	extra.Set("new_org_sig_pq_public_key", rot.NewOrgSig)
+	extra.Set("new_org_pq_proof", rot.NewOrgPf)
 	extra.Set("sealed", string(sealed))
 	extra.Set("wraps", string(wraps))
 	if err := userRequest(apiBase, "rotateOrgVault", keyPath, extra, nil); err != nil {

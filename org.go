@@ -130,12 +130,12 @@ func sealV2ForKemRaw(plaintext []byte, kemPubB64 string) (string, error) {
 // wrapped-for-owner private key (b64, → p3sig_org_key_wraps), and the org private key
 // so the owner can immediately seal secrets / wrap to others. Mirrors
 // P3Crypto.createOrgVaultFor.
-func createOrgVault(ownerPubB64 string) (orgPubB64, wrappedForOwnerB64 string, orgPriv ed25519.PrivateKey, err error) {
+func createOrgVault(ownerPubB64, ownerKemB64 string) (orgPubB64, wrappedForOwnerB64 string, orgPriv ed25519.PrivateKey, err error) {
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		return "", "", nil, err
 	}
-	wrapped, err := sealForKeyRaw(priv, ownerPubB64)
+	wrapped, err := sealForRecipientRaw(priv, ownerPubB64, ownerKemB64)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -207,6 +207,9 @@ type MemberWrap struct {
 // RotateResult is the payload for rotateOrgVault plus the newly-adopted org key.
 type RotateResult struct {
 	NewOrgPub  string             `json:"new_org_public_key"`
+	NewOrgKem  string             `json:"new_org_kem_public_key"`    // X-Wing of the new org key (seal v2 target)
+	NewOrgSig  string             `json:"new_org_sig_pq_public_key"` // its ML-DSA-65 half
+	NewOrgPf   string             `json:"new_org_pq_proof"`          // hybrid proof binding both halves
 	Sealed     []SealedSecret     `json:"sealed"`
 	Wraps      []MemberWrap       `json:"wraps"`
 	NewOrgPriv ed25519.PrivateKey `json:"-"` // held locally; never serialized
@@ -238,14 +241,20 @@ func rotateOrgVault(orgPriv ed25519.PrivateKey, members []OrgMemberKey, secrets 
 		return nil, err
 	}
 	newPubB64 := base64.StdEncoding.EncodeToString(newPub)
+	// The new org key is post-quantum from birth (task #2925): its PQ halves derive from
+	// the same seed, it publishes them with the rotation, and every secret is sealed v2.
+	newKem, newSig, newProof, err := pqKeysFor(newPriv)
+	if err != nil {
+		return nil, err
+	}
 
 	sealed := make([]SealedSecret, 0, len(plain))
 	for _, p := range plain {
-		enc, err := sealForKeyRaw([]byte(p.val), newPubB64)
+		enc, err := sealV2ForKemRaw([]byte(p.val), newKem)
 		if err != nil {
 			return nil, err
 		}
-		meta, err := sealForKeyRaw([]byte(p.meta), newPubB64)
+		meta, err := sealV2ForKemRaw([]byte(p.meta), newKem)
 		if err != nil {
 			return nil, err
 		}
@@ -261,5 +270,5 @@ func rotateOrgVault(orgPriv ed25519.PrivateKey, members []OrgMemberKey, secrets 
 		wraps = append(wraps, MemberWrap{MemberUserID: m.UserID, MemberKeyID: m.KeyID, Wrapped: w})
 	}
 
-	return &RotateResult{NewOrgPub: newPubB64, Sealed: sealed, Wraps: wraps, NewOrgPriv: newPriv}, nil
+	return &RotateResult{NewOrgPub: newPubB64, NewOrgKem: newKem, NewOrgSig: newSig, NewOrgPf: newProof, Sealed: sealed, Wraps: wraps, NewOrgPriv: newPriv}, nil
 }

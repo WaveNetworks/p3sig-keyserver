@@ -70,7 +70,7 @@ func TestOrgVault_Lifecycle(t *testing.T) {
 	memberPub, memberPriv := newKey(t)
 	const secret = "s3cr3t-value"
 
-	orgPubB64, wrappedForOwner, orgPriv, err := createOrgVault(ownerPub)
+	orgPubB64, wrappedForOwner, orgPriv, err := createOrgVault(ownerPub, "")
 	if err != nil {
 		t.Fatalf("createOrgVault: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestOrgVault_Lifecycle(t *testing.T) {
 func TestUnwrapOrgKey_WrongKey(t *testing.T) {
 	ownerPub, _ := newKey(t)
 	_, wrongPriv := newKey(t)
-	_, wrapped, _, err := createOrgVault(ownerPub)
+	_, wrapped, _, err := createOrgVault(ownerPub, "")
 	if err != nil {
 		t.Fatalf("createOrgVault: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestRotateOrgVault(t *testing.T) {
 	ownerPub, _ := newKey(t)
 	memberPub, memberPriv := newKey(t)
 
-	orgPubB64, _, orgPriv, err := createOrgVault(ownerPub)
+	orgPubB64, _, orgPriv, err := createOrgVault(ownerPub, "")
 	if err != nil {
 		t.Fatalf("createOrgVault: %v", err)
 	}
@@ -160,6 +160,19 @@ func TestRotateOrgVault(t *testing.T) {
 	}
 	if len(res.Sealed) != len(copies) || len(res.Wraps) != 1 {
 		t.Fatalf("rotate shape: %d sealed, %d wraps", len(res.Sealed), len(res.Wraps))
+	}
+	// Post-quantum (task #2925): the new org key ships its PQ halves and every secret is seal v2 to it.
+	wantKem, wantSig, _, err := pqKeysFor(res.NewOrgPriv)
+	if err != nil || res.NewOrgKem != wantKem || res.NewOrgSig != wantSig || res.NewOrgPf == "" {
+		t.Fatalf("rotated org key PQ halves wrong: %v", err)
+	}
+	for _, s := range res.Sealed {
+		for _, b := range []string{s.Enc, s.Meta} {
+			raw, _ := base64.StdEncoding.DecodeString(b)
+			if !isSealV2(raw) {
+				t.Fatalf("re-sealed %s is not seal v2 (X-Wing)", s.SecretID)
+			}
+		}
 	}
 
 	// Every re-sealed secret opens under the NEW org key and preserves its value.
@@ -192,5 +205,27 @@ func TestRotateOrgVault(t *testing.T) {
 	}
 	if !bytes.Equal(memberOrgPriv, res.NewOrgPriv) {
 		t.Fatal("member-unwrapped rotated key differs from the new org key")
+	}
+}
+
+// A post-quantum owner gets the org key wrapped with seal v2 to their X-Wing key, and
+// it still opens with their Ed25519 seed (task #2925).
+func TestCreateOrgVault_PQOwnerWrap(t *testing.T) {
+	ownerPub, ownerPriv := newKey(t)
+	kem, err := kemPublicKeyB64(ownerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrapped, orgPriv, err := createOrgVault(ownerPub, kem)
+	if err != nil {
+		t.Fatalf("createOrgVault: %v", err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(wrapped)
+	if !isSealV2(raw) {
+		t.Fatal("owner wrap for a pq owner is not seal v2")
+	}
+	got, err := unwrapOrgKey(wrapped, ownerPriv)
+	if err != nil || !bytes.Equal(got, orgPriv) {
+		t.Fatalf("pq owner unwrap: %v", err)
 	}
 }
