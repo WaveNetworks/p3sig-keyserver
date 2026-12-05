@@ -508,7 +508,9 @@ func (s *keyServer) unwrap(req ksRequest, ip string) ([]byte, error) {
 	wrap, err1 := base64.StdEncoding.DecodeString(req.Wrap)
 	reply, err2 := base64.StdEncoding.DecodeString(req.Reply)
 	sig, err3 := base64.StdEncoding.DecodeString(req.Sig)
-	if err1 != nil || err2 != nil || err3 != nil || len(reply) != 32 || len(sig) != ed25519.SignatureSize {
+	// reply = the app's one-time reply key: 32 bytes X25519 (crypto_box_seal, until §6) or
+	// 1216 bytes X-Wing (seal v2, post-quantum doc §4.1). It is covered by the signature.
+	if err1 != nil || err2 != nil || err3 != nil || (len(reply) != 32 && len(reply) != xwingPubLen) || len(sig) != ed25519.SignatureSize {
 		return nil, ksRefusal{http.StatusBadRequest, "malformed fields"}
 	}
 	pub, _ := base64.StdEncoding.DecodeString(app.Key)
@@ -532,6 +534,9 @@ func (s *keyServer) unwrap(req ksRequest, ip string) ([]byte, error) {
 		return nil, ksRefusal{http.StatusForbidden, "wrap does not open with this key server's chip: " + err.Error()}
 	}
 	defer zero(bundleKey)
+	if len(reply) == xwingPubLen {
+		return SealV2(reply, bundleKey)
+	}
 	var rk [32]byte
 	copy(rk[:], reply)
 	return box.SealAnonymous(nil, bundleKey, &rk, rand.Reader)

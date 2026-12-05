@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/base64"
@@ -150,5 +151,60 @@ func TestKeyserverHybridRoundTrip(t *testing.T) {
 	req, _ = f.request(t, f.now.Unix()+3)
 	if w := f.post(t, req, "203.0.113.7"); w.Code != http.StatusOK {
 		t.Fatalf("classical on PQ server: %d %s", w.Code, w.Body)
+	}
+}
+
+// The app sends a 1216-byte X-Wing reply key: the bundle key comes back as seal v2 and
+// opens only with that key; a reply key swapped after signing is refused.
+func TestKeyserverReplySealV2(t *testing.T) {
+	f := newKSFixture(t)
+	req, _ := f.request(t, f.now.Unix())
+	seed := make([]byte, 32)
+	rand.Read(seed)
+	xk, err := NewXWingKey(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap, _ := base64.StdEncoding.DecodeString(req.Wrap)
+	req.Reply = base64.StdEncoding.EncodeToString(xk.PublicKey())
+	req.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(f.appPriv, ksSigMessage(req.App, req.TS, wrap, req.Reply)))
+	w := f.post(t, req, "203.0.113.7")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var resp map[string]string
+	json.Unmarshal(w.Body.Bytes(), &resp)
+	sealed, _ := base64.StdEncoding.DecodeString(resp["sealed"])
+	if !isSealV2(sealed) || sealed[1] != kemXWing {
+		t.Fatalf("reply is not an X-Wing seal v2: % x", sealed[:2])
+	}
+	key, err := OpenV2(xk, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, _ := chacha20poly1305.NewX(key)
+	nonce, _ := base64.StdEncoding.DecodeString(f.bundle.Nonce)
+	ct, _ := base64.StdEncoding.DecodeString(f.bundle.CT)
+	if got, err := aead.Open(nil, nonce, ct, []byte(ksBundleAAD)); err != nil || !bytes.Equal(got, f.values) {
+		t.Fatalf("values = %s err %v", got, err)
+	}
+	// Another X-Wing key cannot open it.
+	rand.Read(seed)
+	other, _ := NewXWingKey(seed)
+	if _, err := OpenV2(other, sealed); err == nil {
+		t.Fatal("other X-Wing key opened the reply")
+	}
+	// Swap the reply key after signing: refused before the chip is touched.
+	req2, _ := f.request(t, f.now.Unix()+1)
+	req2.Reply = base64.StdEncoding.EncodeToString(other.PublicKey())
+	if w := f.post(t, req2, "203.0.113.7"); w.Code != http.StatusForbidden {
+		t.Fatalf("swapped reply key: %d %s", w.Code, w.Body)
+	}
+	// Any other length: malformed.
+	req3, _ := f.request(t, f.now.Unix()+2)
+	req3.Reply = base64.StdEncoding.EncodeToString(make([]byte, 1215))
+	req3.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(f.appPriv, ksSigMessage(req3.App, req3.TS, wrap, req3.Reply)))
+	if w := f.post(t, req3, "203.0.113.7"); w.Code != http.StatusBadRequest {
+		t.Fatalf("1215-byte reply key: %d %s", w.Code, w.Body)
 	}
 }
