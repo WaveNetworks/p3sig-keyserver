@@ -61,7 +61,21 @@ func main() {
 	case "keygen":
 		err = cmdKeygen(parseFlags(os.Args[2:]))
 	case "init":
-		err = cmdInit(parseFlags(os.Args[2:]))
+		if f := parseFlags(os.Args[2:]); wantsTokenInit(f) {
+			err = cmdInitToken(f)
+		} else {
+			err = cmdInit(f)
+		}
+	case "enroll-token":
+		sub := ""
+		if len(os.Args) > 2 {
+			sub = os.Args[2]
+		}
+		rest := []string{}
+		if len(os.Args) > 3 {
+			rest = os.Args[3:]
+		}
+		err = cmdEnrollToken(sub, parseFlags(rest))
 	case "server":
 		if len(os.Args) < 3 || os.Args[2] != "up" {
 			err = fmt.Errorf("usage: p3sig server up")
@@ -738,6 +752,12 @@ GETTING STARTED
   p3sig init                 Enroll this machine (guided): generate its key, walk you
                              through registering it, and save a profile. After this,
                              the commands below need no --url/--machine/--key flags.
+  p3sig init --token T [--labels a,b] [--system]
+                             Fleet enrollment (Ansible, cloud-init): no prompts, keeps an
+                             existing key, safe to rerun. Lands with NO grants until an
+                             admin approves it. Token also via $P3SIG_ENROLL_TOKEN.
+  p3sig enroll-token create --name N [--org] [--max-uses N] [--hours H] [--labels a,b]
+                             Make a reusable enrollment token (needs p3sig login).
   p3sig server up            Turnkey server: enroll if needed, pull SSH trust files,
                              offer to wire sshd + install a refresh service.
 
