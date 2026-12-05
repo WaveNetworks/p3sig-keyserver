@@ -31,6 +31,12 @@ func loadVaultHybrid(spec string) (*HybridSigner, error) {
 	case spec == "" || spec == "true" || spec == "agent" || strings.HasPrefix(spec, "agent:") ||
 		spec == "dongle" || strings.HasPrefix(spec, "dongle:"):
 		return nil, nil
+	case isRootSpec(spec): // the separate policy root: its own seed (task #2928)
+		k, err := rootSpecKey(spec)
+		if err != nil {
+			return nil, err
+		}
+		priv = k
 	case isUSBSpec(spec):
 		k, err := usbKey(spec)
 		if err != nil {

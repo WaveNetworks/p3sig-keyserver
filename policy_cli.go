@@ -49,16 +49,25 @@ type policyCall func(action string, extra url.Values, v any) error
 type policyStatus struct {
 	Account     string `json:"account"`
 	RootFP      string `json:"root_fp"`
-	RootPQPin   string `json:"root_pq_pin"` // P3PQ:… once the root is post-quantum (task #2925)
+	RootPQPin   string `json:"root_pq_pin"`  // P3PQ:… once the root is post-quantum (task #2925)
+	RootVersion int64  `json:"root_version"` // bumped by each signed root handover (task #2928)
 	Delegations []struct {
-		DeviceFP string `json:"device_fp"`
-		Label    string `json:"label"`
-		Issued   int64  `json:"issued"`
-		Expires  int64  `json:"expires"`
-		Revoked  bool   `json:"revoked"`
+		DeviceFP  string `json:"device_fp"`
+		DeviceKey string `json:"device_key"` // authorized_keys line: `p3sig root rotate` re-signs it
+		Label     string `json:"label"`
+		Issued    int64  `json:"issued"`
+		Expires   int64  `json:"expires"`
+		Revoked   bool   `json:"revoked"`
 	} `json:"delegations"`
 	RevocationsVersion int64 `json:"revocations_version"`
-	Machines           []struct {
+	FreshnessKeys      []struct {
+		KeyFP   string `json:"key_fp"`
+		Key     string `json:"key"`
+		Label   string `json:"label"`
+		Expires int64  `json:"expires"`
+		Revoked bool   `json:"revoked"`
+	} `json:"freshness_keys"`
+	Machines []struct {
 		MachineID  string `json:"machine_id"`
 		Name       string `json:"name"`
 		Version    int64  `json:"version"`
@@ -469,6 +478,13 @@ func loadSigner(spec string) (ssh.Signer, error) {
 	}
 	if isUSBSpec(spec) {
 		return usbSigner(spec)
+	}
+	if isRootSpec(spec) { // the separate policy root file (task #2928)
+		k, err := rootSpecKey(spec)
+		if err != nil {
+			return nil, err
+		}
+		return ssh.NewSignerFromKey(k)
 	}
 	if spec == "dongle" || strings.HasPrefix(spec, "dongle:") {
 		return loadDongleSigner(strings.TrimPrefix(strings.TrimPrefix(spec, "dongle"), ":"))

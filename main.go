@@ -160,6 +160,16 @@ func main() {
 		default:
 			err = fmt.Errorf("unknown org subcommand %q (create | add | grant | secret | rotate)", os.Args[2])
 		}
+	case "root": // the policy root, separate from the vault key (task #2928)
+		sub := ""
+		if len(os.Args) > 2 {
+			sub = os.Args[2]
+		}
+		var rest []string
+		if len(os.Args) > 3 {
+			rest = os.Args[3:]
+		}
+		err = cmdRoot(sub, parseFlags(rest))
 	case "policy":
 		sub := ""
 		if len(os.Args) > 2 {
@@ -816,6 +826,12 @@ VAULT STICKS + DONGLE (setup in 3 commands; no VeraCrypt, no sudo, no ssh-agent)
 
 SIGNED POLICY (what agents accept: root in the safe → delegated dongle/chip keys)
   p3sig policy root --root-key K       Publish the root (once); prints the fingerprint to pin.
+  p3sig root init [--out FILE.p3w]     A policy root SEPARATE from the vault key (own seed, own
+                                       passphrase, hybrid post-quantum), on the DAILY + SAFE sticks.
+  p3sig root rotate --old-root-key K --new-root-key root
+                                       Signed handover (old AND new root sign); pinned agents follow
+                                       on their next pull. Re-signs live delegations + revocations.
+  p3sig root status                    Root version and pin. K may be root[:DRIVE|FILE.p3w].
   p3sig policy delegate --root-key K --device D [--label L] [--expires 90d]
                              Let device D sign policy. D = .pub file, key line or agent[:SHA256:…].
   p3sig policy revoke --root-key K --device D|SHA256:…   Revoke a signing device.
