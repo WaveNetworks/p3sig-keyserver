@@ -109,11 +109,12 @@ func openSealV2Ed(blob []byte, edPriv ed25519.PrivateKey) ([]byte, error) {
 	return OpenV2(k, blob)
 }
 
-// sealV2ForKemRaw seals raw bytes to a base64 X-Wing public key (kem_public_key).
+// sealV2ForKemRaw seals raw bytes to a base64 kem_public_key (X-Wing, or MLKEM768-P256
+// for a chip machine).
 func sealV2ForKemRaw(plaintext []byte, kemPubB64 string) (string, error) {
 	pk, err := base64.StdEncoding.DecodeString(strings.TrimSpace(kemPubB64))
-	if err != nil || len(pk) != xwingPubLen {
-		return "", fmt.Errorf("invalid recipient X-Wing public key")
+	if err != nil || (len(pk) != xwingPubLen && len(pk) != p256HybPub) {
+		return "", fmt.Errorf("invalid recipient post-quantum public key")
 	}
 	out, err := SealV2(pk, plaintext)
 	if err != nil {
@@ -166,8 +167,8 @@ func openOrgSecret(ctB64 string, orgPriv ed25519.PrivateKey) (string, error) {
 
 // wrapOrgKeyFor seals the org private key to a member's personal public key, producing
 // a p3sig_org_key_wraps.wrapped_org_key value. Mirrors P3Crypto.wrapOrgKeyFor.
-func wrapOrgKeyFor(orgPriv ed25519.PrivateKey, memberPubB64 string) (string, error) {
-	return sealForKeyRaw(orgPriv, memberPubB64)
+func wrapOrgKeyFor(orgPriv ed25519.PrivateKey, memberPubB64, memberKemB64 string) (string, error) {
+	return sealForRecipientRaw(orgPriv, memberPubB64, memberKemB64)
 }
 
 // ─── rotation ───────────────────────────────────────────────────────────────
@@ -177,6 +178,7 @@ type OrgMemberKey struct {
 	UserID string `json:"user_id"`
 	KeyID  string `json:"key_id"`
 	Pub    string `json:"public_key"`
+	Kem    string `json:"kem_public_key"` // set once the member published PQ halves → seal v2
 }
 
 // OrgSecretCopy is a secret's copy sealed to the OLD org key (rotate re-seals it):
@@ -252,7 +254,7 @@ func rotateOrgVault(orgPriv ed25519.PrivateKey, members []OrgMemberKey, secrets 
 
 	wraps := make([]MemberWrap, 0, len(members))
 	for _, m := range members {
-		w, err := sealForKeyRaw(newPriv, m.Pub)
+		w, err := sealForRecipientRaw(newPriv, m.Pub, m.Kem)
 		if err != nil {
 			return nil, err
 		}

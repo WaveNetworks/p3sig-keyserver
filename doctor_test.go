@@ -72,7 +72,7 @@ func (fx *doctorFixture) call(k ed25519.PrivateKey) policyCall {
 				if fx.badCopy && idx == 0 {
 					to = docKey(fx.t)
 				}
-				c, err := sealSecretFor("value-not-printed", secretMeta{Label: "s"}, "k", pubB64(to))
+				c, err := sealSecretFor("value-not-printed", secretMeta{Label: "s"}, "k", pubB64(to), "")
 				if err != nil {
 					return err
 				}

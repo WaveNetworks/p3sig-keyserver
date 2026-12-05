@@ -233,6 +233,7 @@ type resealWork struct {
 	Missing  []struct {
 		KeyID     string `json:"key_id"`
 		PublicKey string `json:"public_key"`
+		Kem       string `json:"kem_public_key"`
 	} `json:"missing"`
 	Copies map[string]struct {
 		Enc  string `json:"encrypted_data"`
@@ -329,7 +330,7 @@ func secretReseal(call policyCall, vaultKey ed25519.PrivateKey, dev ssh.Signer, 
 		for _, r := range w.Missing {
 			var c sealedCopy
 			if ownKey[r.KeyID] {
-				if c, err = sealSecretFor(value, meta, r.KeyID, r.PublicKey); err != nil {
+				if c, err = sealSecretFor(value, meta, r.KeyID, r.PublicKey, r.Kem); err != nil {
 					return 0, 0, err
 				}
 				plain++

@@ -157,7 +157,7 @@ func wrapToAllKeys(apiBase, keyPath string, orgPriv ed25519.PrivateKey, memberID
 		if k.KeyID == skipKeyID {
 			continue
 		}
-		wrapped, err := wrapOrgKeyFor(orgPriv, k.Pub)
+		wrapped, err := wrapOrgKeyFor(orgPriv, k.Pub, k.Kem)
 		if err != nil {
 			return n, err
 		}
@@ -200,7 +200,7 @@ func cmdOrgSecretSet(f map[string]string, name string) error {
 	meta := secretMeta{Label: name, Provider: f["provider"]}
 	copies := make([]sealedCopy, 0, len(rec.Recipients))
 	for _, r := range rec.Recipients {
-		c, err := sealSecretFor(value, meta, r.KeyID, r.Pub)
+		c, err := sealSecretFor(value, meta, r.KeyID, r.Pub, r.Kem)
 		if err != nil {
 			return fmt.Errorf("seal to org key %s: %w", r.KeyID, err)
 		}
@@ -360,7 +360,7 @@ func cmdOrgRotate(f map[string]string) error {
 			continue
 		}
 		for _, k := range m.Keys {
-			members = append(members, OrgMemberKey{UserID: m.UserID.String(), KeyID: k.KeyID, Pub: k.Pub})
+			members = append(members, OrgMemberKey{UserID: m.UserID.String(), KeyID: k.KeyID, Pub: k.Pub, Kem: k.Kem})
 		}
 	}
 
@@ -389,6 +389,7 @@ func cmdOrgRotate(f map[string]string) error {
 type orgKeyRef struct {
 	KeyID string `json:"key_id"`
 	Pub   string `json:"public_key"`
+	Kem   string `json:"kem_public_key"` // empty until that key published PQ halves
 }
 
 // orgSecretRow is one row from listOrgSecrets: the name is sealed to the org key.

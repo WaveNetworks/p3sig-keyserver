@@ -18,7 +18,7 @@ func TestAddVaultKey(t *testing.T) {
 	_, nk, _ := ed25519.GenerateKey(rand.Reader)
 	oldPub := base64.StdEncoding.EncodeToString(old.Public().(ed25519.PublicKey))
 	newPub := base64.StdEncoding.EncodeToString(nk.Public().(ed25519.PublicKey))
-	c, err := sealSecretFor("hunter2", secretMeta{Label: "db"}, "k-old", oldPub)
+	c, err := sealSecretFor("hunter2", secretMeta{Label: "db"}, "k-old", oldPub, "")
 	if err != nil {
 		t.Fatal(err)
 	}

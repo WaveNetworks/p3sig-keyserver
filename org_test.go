@@ -96,7 +96,7 @@ func TestOrgVault_Lifecycle(t *testing.T) {
 	}
 
 	// Admit a member: wrap the org key to their personal public key.
-	wrappedForMember, err := wrapOrgKeyFor(orgPriv, memberPub)
+	wrappedForMember, err := wrapOrgKeyFor(orgPriv, memberPub, "")
 	if err != nil {
 		t.Fatalf("wrapOrgKeyFor: %v", err)
 	}

@@ -110,7 +110,7 @@ func TestSecretResealSigns(t *testing.T) {
 	v2Pub, v2Priv, _ := ed25519.GenerateKey(rand.Reader)
 	mPub, mPriv, _ := ed25519.GenerateKey(rand.Reader)
 	b64 := base64.StdEncoding.EncodeToString
-	own, err := sealSecretFor("hunter2", secretMeta{Label: "DB_PASS"}, "KU1", b64(vPub))
+	own, err := sealSecretFor("hunter2", secretMeta{Label: "DB_PASS"}, "KU1", b64(vPub), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestOrgSecretResealSigns(t *testing.T) {
 	mPub, mPriv, _ := ed25519.GenerateKey(rand.Reader)
 	xPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	b64 := base64.StdEncoding.EncodeToString
-	org, err := sealSecretFor("s3cret", secretMeta{Label: "API_TOKEN"}, "KO", b64(oPub))
+	org, err := sealSecretFor("s3cret", secretMeta{Label: "API_TOKEN"}, "KO", b64(oPub), "")
 	if err != nil {
 		t.Fatal(err)
 	}

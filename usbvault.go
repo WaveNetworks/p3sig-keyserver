@@ -438,7 +438,7 @@ func addVaultKey(call policyCall, old, newKey ed25519.PrivateKey, label string, 
 			if !opened {
 				return 0, fmt.Errorf("secret %s: none of its copies opens with the signing key", w.SecretID)
 			}
-			c, err := sealSecretFor(value, meta, m.KeyID, m.PublicKey)
+			c, err := sealSecretFor(value, meta, m.KeyID, m.PublicKey, m.Kem)
 			if err != nil {
 				return 0, err
 			}

@@ -536,8 +536,18 @@ func cmdLogin(f map[string]string) error {
 	if label == "" {
 		label = "(unlabeled)"
 	}
-	fmt.Printf("Authenticated to p3sig.\n  account:  %s\n  via key:  %s  (%d key(s) on the account)\n\n",
+	fmt.Printf("Authenticated to p3sig.\n  account:  %s\n  via key:  %s  (%d key(s) on the account)\n",
 		who.UserID, label, who.KeyCount)
+	// Publish this key's post-quantum halves (derived from the same seed; no new
+	// backup). Idempotent: the server keeps the first values and ignores repeats.
+	if key, err := loadKey(keyPath); err == nil {
+		if changed, err := publishPqKeys(apiBase, key); err != nil {
+			fmt.Fprintf(os.Stderr, "  warning: %v\n", err)
+		} else if changed {
+			fmt.Println("  post-quantum keys published (X-Wing seal + ML-DSA-65 signatures)")
+		}
+	}
+	fmt.Println()
 
 	in := bufio.NewReader(os.Stdin)
 	name := ask(in, "Save this identity as", firstNonEmpty(f["identity"], "default"))
@@ -575,8 +585,16 @@ func cmdSecretSet(f map[string]string, name string) error {
 		Keys []struct {
 			KeyID string `json:"key_id"`
 			Pub   string `json:"public_key"`
+			Kem   string `json:"kem_public_key"`
 			Label string `json:"label"`
 		} `json:"keys"`
+	}
+	// 0. make sure this key's post-quantum halves are published (no-op once done),
+	// so the copy sealed to it below is seal v2 (task #2925).
+	if key, err := loadKey(keyPath); err == nil {
+		if _, err := publishPqKeys(apiBase, key); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v (sealing classically to this key)\n", err)
+		}
 	}
 	if err := userRequest(apiBase, "getMyVaultKeys", keyPath, nil, &mk); err != nil {
 		return err
@@ -594,7 +612,7 @@ func cmdSecretSet(f map[string]string, name string) error {
 	meta := secretMeta{Label: name, Provider: f["provider"]}
 	copies := make([]sealedCopy, 0, len(mk.Keys))
 	for _, k := range mk.Keys {
-		c, err := sealSecretFor(value, meta, k.KeyID, k.Pub)
+		c, err := sealSecretFor(value, meta, k.KeyID, k.Pub, k.Kem)
 		if err != nil {
 			return fmt.Errorf("seal to key %s: %w", k.Label, err)
 		}
@@ -672,14 +690,15 @@ type sealedCopy struct {
 	Meta  string `json:"encrypted_meta"`
 }
 
-// sealSecretFor seals a value and its name to one recipient public key.
-func sealSecretFor(value string, name secretMeta, keyID, pubB64 string) (sealedCopy, error) {
-	enc, err := sealForKey(value, pubB64)
+// sealSecretFor seals a value and its name to one recipient key: seal v2 when the
+// key has published its kem_public_key, the classical sealed box otherwise.
+func sealSecretFor(value string, name secretMeta, keyID, pubB64, kemB64 string) (sealedCopy, error) {
+	enc, err := sealForRecipientRaw([]byte(value), pubB64, kemB64)
 	if err != nil {
 		return sealedCopy{}, err
 	}
 	j, _ := json.Marshal(name)
-	meta, err := sealForKey(string(j), pubB64)
+	meta, err := sealForRecipientRaw(j, pubB64, kemB64)
 	if err != nil {
 		return sealedCopy{}, err
 	}
