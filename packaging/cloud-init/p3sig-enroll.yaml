@@ -1,0 +1,40 @@
+#cloud-config
+# p3sig fleet enrollment at first boot (AWS user-data, GCP startup metadata, Azure custom data).
+# Replace the three values. The token is reusable and scoped (max uses, expiry, labels):
+# make it with `p3sig enroll-token create --name autoscale --max-uses 500 --hours 72 --labels web`.
+# Machines enroll with NO grants; approve them with `p3sig machine approve --bundle B --all-waiting`.
+write_files:
+  - path: /etc/p3sig/enroll.env
+    permissions: "0600"
+    content: |
+      P3SIG_ENROLL_TOKEN=p3e_REPLACE_ME
+      P3SIG_VERSION=0.6.0
+      P3SIG_SHA256_AMD64=REPLACE_WITH_SHA256_FROM_checksums.txt
+      P3SIG_ROOT=SHA256:REPLACE_WITH_ROOT_PIN
+      P3SIG_LABELS=web,autoscale
+runcmd:
+  - |
+    set -eu
+    . /etc/p3sig/enroll.env
+    asset="p3sig_${P3SIG_VERSION}_linux_amd64.tar.gz"
+    tmp="$(mktemp -d)"
+    curl -fsSL "https://github.com/WaveNetworks/p3sig-keyserver/releases/download/v${P3SIG_VERSION}/${asset}" -o "$tmp/p.tgz"
+    echo "${P3SIG_SHA256_AMD64}  $tmp/p.tgz" | sha256sum -c -
+    tar -xzf "$tmp/p.tgz" -C "$tmp" p3sig && install -m 0755 "$tmp/p3sig" /usr/local/bin/p3sig && rm -rf "$tmp"
+    export P3SIG_ENROLL_TOKEN
+    /usr/local/bin/p3sig init --system --labels "$P3SIG_LABELS" --hostname "$(hostname -f)"
+    machine="$(python3 -c 'import json;c=json.load(open("/etc/p3sig/config.json"));print(c["profiles"][c.get("default_profile","default")]["machine"])' 2>/dev/null || sed -n 's/.*"machine": *"\([^"]*\)".*/\1/p' /etc/p3sig/config.json | head -1)"
+    cat > /etc/systemd/system/p3sig-agent.service <<UNIT
+    [Unit]
+    Description=p3sig agent
+    After=network-online.target
+    Wants=network-online.target
+    [Service]
+    ExecStart=/usr/local/bin/p3sig agent run --machine ${machine} --key /etc/p3sig/machine.key --out /etc/p3sig/ssh --interval 300 --root ${P3SIG_ROOT} --require-signed
+    Restart=always
+    RestartSec=10
+    [Install]
+    WantedBy=multi-user.target
+    UNIT
+    sed -i 's/^P3SIG_ENROLL_TOKEN=.*/P3SIG_ENROLL_TOKEN=used/' /etc/p3sig/enroll.env
+    systemctl daemon-reload && systemctl enable --now p3sig-agent.service

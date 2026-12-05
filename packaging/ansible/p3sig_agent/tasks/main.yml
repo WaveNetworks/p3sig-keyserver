@@ -1,0 +1,154 @@
+---
+# p3sig_agent: install the binary, enroll with a reusable scoped token, run the agent.
+# Idempotent: a rerun on an enrolled machine keeps the key, spends no token use
+# (`p3sig init --token` answers "p3sig: unchanged"), and reports changed=0.
+
+- name: Check the inputs
+  ansible.builtin.assert:
+    that:
+      - p3sig_binary_src | length > 0 or p3sig_version | length > 0
+      - p3sig_root_pin == "" or p3sig_root_pin is match("^SHA256:")
+    fail_msg: >-
+      Set p3sig_version (a release with `p3sig init --token`) or p3sig_binary_src
+      (a binary on the controller). p3sig_root_pin, when set, is the SHA256:… pin
+      from `p3sig root status`.
+    quiet: true
+
+# ── binary ────────────────────────────────────────────────────────────────────
+- name: Install p3sig from a binary on the controller
+  ansible.builtin.copy:
+    src: "{{ p3sig_binary_src }}"
+    dest: "{{ p3sig_bin }}"
+    mode: "0755"
+  when: p3sig_binary_src | length > 0
+
+- name: Read the installed p3sig version
+  ansible.builtin.command: "{{ p3sig_bin }} version"
+  register: p3sig_installed
+  changed_when: false
+  failed_when: false
+  when: p3sig_binary_src | length == 0
+
+- name: Install a p3sig release
+  when:
+    - p3sig_binary_src | length == 0
+    - (p3sig_installed.stdout | default('')) is not search('\\b' ~ (p3sig_version | regex_replace('^v', '') | regex_escape) ~ '$')
+  vars:
+    p3sig_v: "{{ p3sig_version | regex_replace('^v', '') }}"
+    p3sig_arch: "{{ {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}[ansible_architecture] }}"
+    p3sig_asset: "p3sig_{{ p3sig_v }}_linux_{{ p3sig_arch }}.tar.gz"
+    p3sig_base: "https://github.com/{{ p3sig_release_repo }}/releases/download/v{{ p3sig_v }}"
+  block:
+    - name: Make a download directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: p3sig_tmp
+
+    - name: Fetch the release checksums
+      ansible.builtin.uri:
+        url: "{{ p3sig_base }}/checksums.txt"
+        return_content: true
+      register: p3sig_sums
+      when: p3sig_release_sha256 | length == 0
+
+    - name: Download the release (refused unless the sha256 matches)
+      ansible.builtin.get_url:
+        url: "{{ p3sig_base }}/{{ p3sig_asset }}"
+        dest: "{{ p3sig_tmp.path }}/p3sig.tar.gz"
+        checksum: >-
+          sha256:{{ p3sig_release_sha256 if p3sig_release_sha256 | length > 0 else
+          (p3sig_sums.content.splitlines() | select('search', ' ' ~ p3sig_asset ~ '$') | first).split()[0] }}
+        mode: "0600"
+
+    - name: Unpack it
+      ansible.builtin.unarchive:
+        src: "{{ p3sig_tmp.path }}/p3sig.tar.gz"
+        dest: "{{ p3sig_tmp.path }}"
+        remote_src: true
+
+    - name: Install the binary
+      ansible.builtin.copy:
+        src: "{{ p3sig_tmp.path }}/p3sig"
+        dest: "{{ p3sig_bin }}"
+        mode: "0755"
+        remote_src: true
+  always:
+    - name: Remove the download directory
+      ansible.builtin.file:
+        path: "{{ p3sig_tmp.path }}"
+        state: absent
+      when: p3sig_tmp.path is defined
+      changed_when: false
+
+# ── enrollment ────────────────────────────────────────────────────────────────
+- name: Look for an existing enrollment
+  ansible.builtin.stat:
+    path: "{{ p3sig_config }}"
+  register: p3sig_cfg_stat
+
+- name: Need a token for a machine that is not enrolled yet
+  ansible.builtin.assert:
+    that: p3sig_enroll_token | length > 0
+    fail_msg: "{{ inventory_hostname }} is not enrolled and p3sig_enroll_token is empty."
+    quiet: true
+  when: not p3sig_cfg_stat.stat.exists
+
+# Token via the environment, never argv (keeps it out of ps and logs).
+# Rerun = same key, same machine, no token use spent, stdout "p3sig: unchanged".
+- name: Enroll (p3sig init --token)
+  ansible.builtin.command:
+    argv: >-
+      {{ [p3sig_bin, 'init', '--system', '--url', p3sig_url, '--config', p3sig_config, '--key', p3sig_key, '--hostname', p3sig_hostname]
+         + (['--labels', p3sig_labels | join(',')] if p3sig_labels | length > 0 else [])
+         + (['--attestation', p3sig_attestation] if p3sig_attestation | length > 0 else []) }}
+  environment:
+    P3SIG_ENROLL_TOKEN: "{{ p3sig_enroll_token }}"
+  register: p3sig_init
+  changed_when: "p3sig_init.stdout is search('^p3sig: enrolled', multiline=true)"
+  no_log: true
+  when: p3sig_enroll_token | length > 0
+
+- name: Show the enrollment result
+  ansible.builtin.debug:
+    msg: "{{ p3sig_init.stdout_lines | default([]) | select('search', '^p3sig: ') | list }}"
+  when: p3sig_init is not skipped
+
+- name: Read the machine id
+  ansible.builtin.slurp:
+    src: "{{ p3sig_config }}"
+  register: p3sig_cfg_raw
+
+- name: Remember the machine id
+  ansible.builtin.set_fact:
+    p3sig_machine_id: >-
+      {{ (p3sig_cfg_raw.content | b64decode | from_json).profiles[(p3sig_cfg_raw.content | b64decode | from_json).default_profile | default('default')].machine }}
+
+# ── agent ─────────────────────────────────────────────────────────────────────
+- name: Agent output directory
+  ansible.builtin.file:
+    path: "{{ p3sig_out }}/principals"
+    state: directory
+    mode: "0755"
+
+- name: Install the p3sig-agent unit (root pinned when p3sig_root_pin is set)
+  ansible.builtin.template:
+    src: p3sig-agent.service.j2
+    dest: "{{ p3sig_unit_path }}"
+    mode: "0644"
+  notify: Restart p3sig-agent
+
+- name: Enable and start p3sig-agent
+  ansible.builtin.systemd:
+    name: p3sig-agent.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: p3sig_manage_service | bool
+
+- name: sshd drop-in
+  ansible.builtin.template:
+    src: sshd-p3sig.conf.j2
+    dest: /etc/ssh/sshd_config.d/p3sig.conf
+    mode: "0644"
+  notify: Reload sshd
+  when: p3sig_sshd_dropin | bool

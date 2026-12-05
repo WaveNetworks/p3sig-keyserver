@@ -62,3 +62,22 @@ jobs:
 
       - name: Test (hardware tests self-skip without P3SIG_HW_TEST)
         run: go test ./...
+
+  # Fleet enrollment (task #2930): the Ansible role on 3 throwaway containers
+  # against a stand-in enrollMachine; a rerun must report changed=0.
+  ansible-fleet-test:
+    name: ansible role on 3 containers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build a linux p3sig
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/p3sig" .
+      - name: Install ansible-core + community.docker
+        run: |
+          pipx install ansible-core
+          ansible-galaxy collection install community.docker
+      - name: Role on 3 containers (enroll, rerun = no change, 4th refused)
+        run: P3SIG_BIN="$RUNNER_TEMP/p3sig" packaging/ansible/tests/run.sh

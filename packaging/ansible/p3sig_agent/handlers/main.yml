@@ -1,0 +1,11 @@
+---
+- name: Restart p3sig-agent
+  ansible.builtin.systemd:
+    name: p3sig-agent.service
+    state: restarted
+    daemon_reload: true
+  when: p3sig_manage_service | bool
+
+- name: Reload sshd
+  ansible.builtin.shell: systemctl reload sshd || systemctl reload ssh
+  when: p3sig_manage_service | bool

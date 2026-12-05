@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: p3sig_agent
+  author: WaveNetworks
+  description: Enroll machines into p3sig with a reusable scoped token and run the p3sig agent
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Debian
+    - name: Ubuntu
+    - name: EL
+dependencies: []

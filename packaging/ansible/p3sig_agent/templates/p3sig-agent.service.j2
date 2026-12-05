@@ -1,0 +1,14 @@
+# Managed by Ansible (p3sig_agent role)
+[Unit]
+Description=p3sig agent — refresh sshd CA trust files and secrets
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={{ p3sig_bin }} agent run --url {{ p3sig_url }} --machine {{ p3sig_machine_id }} --key {{ p3sig_key }} --out {{ p3sig_out }} --interval {{ p3sig_agent_interval }}{% if p3sig_root_pin %} --root {{ p3sig_root_pin }} --require-signed{% endif %}
+
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,34 @@
+---
+# Enrollment token from the web UI ("Enroll a fleet") or `p3sig enroll-token create`.
+# Reusable and scoped (max uses, expiry, org, labels). Keep it in Vault / an env var.
+# Machines enroll with NO grants: they wait for approval (`p3sig machine approve`).
+p3sig_enroll_token: ""
+p3sig_labels: []
+p3sig_url: "https://p3sig.com/p3sig/api/index.php"
+# Name shown in "Waiting for approval". Defaults to the inventory name.
+p3sig_hostname: "{{ inventory_hostname }}"
+# Optional attestation blob (§2.5) for tokens made with --require-attestation.
+p3sig_attestation: ""
+
+# Policy root pin (`p3sig root status`, "post-quantum pin"). When set, the agent
+# applies ONLY policy signed by this root (--root … --require-signed).
+p3sig_root_pin: ""
+
+# Binary. Either a released version (downloaded from GitHub and checked against
+# the release's checksums.txt, or against p3sig_release_sha256 when you pin it),
+# or a binary already on the controller (air-gapped fleets, CI).
+p3sig_version: ""
+p3sig_release_sha256: ""
+p3sig_release_repo: "WaveNetworks/p3sig-keyserver"
+p3sig_binary_src: ""
+p3sig_bin: /usr/local/bin/p3sig
+
+p3sig_config: /etc/p3sig/config.json
+p3sig_key: /etc/p3sig/machine.key
+p3sig_out: /etc/p3sig/ssh
+p3sig_unit_path: /etc/systemd/system/p3sig-agent.service
+p3sig_agent_interval: 300
+# Point sshd at the trust files (/etc/ssh/sshd_config.d/p3sig.conf). Off by
+# default: turn it on once the machines are approved and the agent has pulled.
+p3sig_sshd_dropin: false
+p3sig_manage_service: "{{ ansible_service_mgr | default('') == 'systemd' }}"

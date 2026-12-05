@@ -1,0 +1,12 @@
+---
+- hosts: fleet
+  become: false
+  vars:
+    p3sig_binary_src: "{{ lookup('env', 'P3SIG_BIN') }}"
+    p3sig_url: "http://127.0.0.1:8099/"
+    p3sig_enroll_token: "{{ lookup('env', 'P3SIG_TOKEN') }}"
+    p3sig_labels: [ci, fleet]
+    p3sig_root_pin: "SHA256:ci-test-pin"
+    p3sig_manage_service: false
+  roles:
+    - p3sig_agent

@@ -1,0 +1,11 @@
+---
+# ansible-playbook -i inventory site.example.yml -e @vault.yml
+# vault.yml: p3sig_enroll_token: "…"   (ansible-vault encrypt vault.yml)
+- hosts: all
+  become: true
+  vars:
+    p3sig_version: "0.6.0"              # first release with `p3sig init --token`
+    p3sig_labels: [web, eu-west]
+    p3sig_root_pin: "SHA256:…"           # `p3sig root status` → post-quantum pin
+  roles:
+    - p3sig_agent
