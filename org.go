@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strings"
 
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/nacl/box"
 )
 
@@ -57,6 +58,14 @@ func openSealedBoxRaw(encryptedB64 string, edPriv ed25519.PrivateKey) ([]byte, e
 	if err != nil {
 		return nil, fmt.Errorf("invalid base64: %w", err)
 	}
+	if isSealV2(ciphertext) {
+		// Seal v2 (task #2925): X-Wing key derived from the same Ed25519 seed. A classical
+		// box starts with a random X25519 point, so a v2-looking header that does not
+		// open falls through to the classical reader.
+		if pt, err := openSealV2Ed(ciphertext, edPriv); err == nil {
+			return pt, nil
+		}
+	}
 	edPub := edPriv.Public().(ed25519.PublicKey)
 	xPub, err := ed25519PubToX25519(edPub)
 	if err != nil {
@@ -68,6 +77,49 @@ func openSealedBoxRaw(encryptedB64 string, edPriv ed25519.PrivateKey) ([]byte, e
 		return nil, fmt.Errorf("decryption failed — wrong key or corrupted ciphertext")
 	}
 	return plaintext, nil
+}
+
+// ─── seal v2 (post-quantum, task #2925; docs/post-quantum.md §3 + §4.1) ──────────
+
+// xwingFromEd derives the X-Wing key of an Ed25519 private key (seed → §3 label).
+func xwingFromEd(edPriv ed25519.PrivateKey) (*XWingKey, error) {
+	xs, _ := DerivePQSeeds(edPriv.Seed())
+	return NewXWingKey(xs)
+}
+
+// kemPublicKeyB64 is what p3sig_keys.kem_public_key holds for this key.
+func kemPublicKeyB64(edPriv ed25519.PrivateKey) (string, error) {
+	k, err := xwingFromEd(edPriv)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(k.PublicKey()), nil
+}
+
+func isSealV2(b []byte) bool {
+	return len(b) >= 2+xwingCtLen+chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead &&
+		b[0] == sealV2Version && b[1] == kemXWing
+}
+
+func openSealV2Ed(blob []byte, edPriv ed25519.PrivateKey) ([]byte, error) {
+	k, err := xwingFromEd(edPriv)
+	if err != nil {
+		return nil, err
+	}
+	return OpenV2(k, blob)
+}
+
+// sealV2ForKemRaw seals raw bytes to a base64 X-Wing public key (kem_public_key).
+func sealV2ForKemRaw(plaintext []byte, kemPubB64 string) (string, error) {
+	pk, err := base64.StdEncoding.DecodeString(strings.TrimSpace(kemPubB64))
+	if err != nil || len(pk) != xwingPubLen {
+		return "", fmt.Errorf("invalid recipient X-Wing public key")
+	}
+	out, err := SealV2(pk, plaintext)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(out), nil
 }
 
 // ─── org vault operations (mirror P3Crypto) ────────────────────────────────────
