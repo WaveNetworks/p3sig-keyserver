@@ -31,7 +31,7 @@ func TestSignedSecretBundles(t *testing.T) {
 		return tr
 	}
 	open := func(by ssh.Signer, s SignedSecret, id, name string, tr *secretTrust) (string, error) {
-		ct, err := sealSignedSecret(by, s, mPubB64)
+		ct, err := sealSignedSecret(by, s, mPubB64, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,7 +73,7 @@ func TestSignedSecretBundles(t *testing.T) {
 	}
 
 	// Tampered envelope bytes never fall back to the raw plaintext.
-	ct, _ := sealSignedSecret(f.chip, good, mPubB64)
+	ct, _ := sealSignedSecret(f.chip, good, mPubB64, "")
 	plain, _ := openSealedBox(ct, mPriv)
 	if v, err := openSecretValue(strings.Replace(plain, "\"secret\"", "\"secret\" ", 1)+"x", "s1", "DB_PASS", me, trustFor(), f.now); err == nil || v != "" {
 		t.Errorf("tampered envelope accepted: %q", v)

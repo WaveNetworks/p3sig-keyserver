@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -96,5 +97,93 @@ func TestPublishPqKeysRequest(t *testing.T) {
 	}
 	if got["action"] != "publishPqKeys" || got["kem_public_key"] == "" || got["sig_pq_public_key"] == "" || got["proof"] == "" || got["signature"] == "" {
 		t.Fatalf("form: %v", got)
+	}
+}
+
+// Machine copies (task #2925): a machine key that published its kem gets a seal v2
+// signed envelope + name; both open with the plain machine Ed25519 key and verify.
+func TestSignedSecretSealV2ToMachine(t *testing.T) {
+	f := newPolicyFixture(t)
+	mPub, mPriv, _ := ed25519.GenerateKey(rand.Reader)
+	mPubB64 := base64.StdEncoding.EncodeToString(mPub)
+	kem, err := kemPublicKeyB64(mPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := machineKeyFP(mPub)
+	tr, err := newSecretTrust(f.signed(t, f.chip, 1, f.caKey), f.rootFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := SignedSecret{Account: "7", SecretID: "s1", Name: "DB_PASS", Value: "hunter2", Recipient: me, Issued: f.now.Unix()}
+	v2, err := sealSignedSecret(f.chip, s, mPubB64, kem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	classic, _ := sealSignedSecret(f.chip, s, mPubB64, "")
+	r2, _ := base64.StdEncoding.DecodeString(v2)
+	rc, _ := base64.StdEncoding.DecodeString(classic)
+	if len(r2) < len(rc)+1000 {
+		t.Fatalf("not a seal v2 (len %d vs classical %d)", len(r2), len(rc))
+	}
+	plain, err := openSealedBox(v2, mPriv)
+	if err != nil {
+		t.Fatalf("open v2 machine copy: %v", err)
+	}
+	if v, err := openSecretValue(plain, "s1", "DB_PASS", me, tr, f.now); err != nil || v != "hunter2" {
+		t.Fatalf("verify v2 machine copy: %q %v", v, err)
+	}
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := openSealedBox(v2, other); err == nil {
+		t.Fatal("v2 machine copy opened with another key")
+	}
+	meta, _ := sealForRecipientRaw([]byte(`{"label":"DB_PASS"}`), mPubB64, kem)
+	if m, err := openSecretName(meta, mPriv); err != nil || m.Label != "DB_PASS" {
+		t.Fatalf("v2 name: %+v %v", m, err)
+	}
+}
+
+// The agent publishes its machine key's PQ halves when getSealedSecrets lists it in
+// pq_pending (machine-signed request), and not when it is absent.
+func TestFetchSecretsPublishesMachinePq(t *testing.T) {
+	mPub, mPriv, _ := ed25519.GenerateKey(rand.Reader)
+	mPubB64 := base64.StdEncoding.EncodeToString(mPub)
+	for _, pending := range []bool{true, false} {
+		var actions []string
+		var pub map[string]string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			a := r.PostForm.Get("action")
+			actions = append(actions, a)
+			res := map[string]any{}
+			switch a {
+			case "getSealedSecrets":
+				res = map[string]any{"secrets": []any{}, "count": 0, "pq_pending": []string{}}
+				if pending {
+					res["pq_pending"] = []string{"other", mPubB64}
+				}
+			case "publishMachinePqKeys":
+				pub = map[string]string{}
+				for k := range r.PostForm {
+					pub[k] = r.PostForm.Get(k)
+				}
+				res = map[string]any{"key_id": "K", "pq": 1, "changed": true}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": res})
+		}))
+		if _, err := fetchSecrets(srv.URL, "M1", mPriv, "", "", false); err != nil {
+			t.Fatalf("pending=%v: %v", pending, err)
+		}
+		srv.Close()
+		published := pub != nil
+		if published != pending {
+			t.Fatalf("pending=%v published=%v actions=%v", pending, published, actions)
+		}
+		if pending {
+			kem, sp, proof := pub["kem_public_key"], pub["sig_pq_public_key"], pub["proof"]
+			if pub["machine_id"] != "M1" || pub["public_key"] != mPubB64 || kem == "" || sp == "" || proof == "" || pub["signature"] == "" {
+				t.Fatalf("form: %v", pub)
+			}
+		}
 	}
 }

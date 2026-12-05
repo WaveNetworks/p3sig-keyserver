@@ -74,6 +74,36 @@ func publishPqKeys(apiBase string, key ed25519.PrivateKey) (changed bool, err er
 	return res.Changed, nil
 }
 
+// pqPublishForm is the publishPqKeys / publishMachinePqKeys request body for key.
+func pqPublishForm(key ed25519.PrivateKey) (url.Values, error) {
+	kem, spk, proof, err := pqKeysFor(key)
+	if err != nil {
+		return nil, err
+	}
+	extra := url.Values{}
+	extra.Set("public_key", base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)))
+	extra.Set("kem_public_key", kem)
+	extra.Set("sig_pq_public_key", spk)
+	extra.Set("proof", proof)
+	return extra, nil
+}
+
+// publishMachinePqKeys attaches a MACHINE key's PQ halves to its p3sig_keys row: a
+// machine-signed request (pullInto), same proof as the vault keys. Idempotent.
+func publishMachinePqKeys(apiBase, machine string, key ed25519.PrivateKey) (changed bool, err error) {
+	extra, err := pqPublishForm(key)
+	if err != nil {
+		return false, err
+	}
+	var res struct {
+		Changed bool `json:"changed"`
+	}
+	if err := pullInto(apiBase, "publishMachinePqKeys", machine, key, extra, &res); err != nil {
+		return false, fmt.Errorf("publish machine post-quantum keys: %w", err)
+	}
+	return res.Changed, nil
+}
+
 // sealForRecipientRaw writes seal v2 (X-Wing / MLKEM768-P256) to a recipient that
 // has published its kem_public_key, and the classical sealed box otherwise. Both
 // open with openSealedBoxRaw.

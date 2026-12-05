@@ -498,9 +498,21 @@ func fetchSecrets(apiBase, machine string, key ed25519.PrivateKey, bundle, rootF
 			Encrypted string `json:"encrypted_data"`
 			Meta      string `json:"encrypted_meta"`
 		} `json:"secrets"`
+		PqPending []string `json:"pq_pending"`
 	}
 	if err := pullInto(apiBase, "getSealedSecrets", machine, key, extra, &res); err != nil {
 		return nil, err
+	}
+	// Post-quantum (task #2925): the server lists this machine's keys still at pq=0;
+	// publish ours once so later copies to it are sealed v2. Never fatal for the pull.
+	myPub := base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
+	for _, p := range res.PqPending {
+		if p == myPub {
+			if _, err := publishMachinePqKeys(apiBase, machine, key); err != nil {
+				fmt.Fprintf(os.Stderr, "p3sig: warning: %v\n", err)
+			}
+			break
+		}
 	}
 	// Sign-then-seal (task #2598): with a pinned root, a signed value must verify
 	// against the device chain before it is used.

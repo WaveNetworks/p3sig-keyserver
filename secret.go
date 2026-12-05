@@ -116,8 +116,9 @@ func (t *secretTrust) delegatedAccounts(signerFP string, now time.Time) (map[str
 }
 
 // sealSignedSecret signs s with a delegated device key and seals the envelope to
-// the recipient machine's Ed25519 public key (base64).
-func sealSignedSecret(device ssh.Signer, s SignedSecret, recipientPubB64 string) (string, error) {
+// the recipient machine: seal v2 to its kem_public_key when it published one (task
+// #2925), else the classical sealed box to its Ed25519 public key (base64).
+func sealSignedSecret(device ssh.Signer, s SignedSecret, recipientPubB64, recipientKemB64 string) (string, error) {
 	blob, err := signBlob(device, ctxSecret, s)
 	if err != nil {
 		return "", err
@@ -126,7 +127,7 @@ func sealSignedSecret(device ssh.Signer, s SignedSecret, recipientPubB64 string)
 	if err != nil {
 		return "", err
 	}
-	return sealForKeyRaw(append([]byte(signedSecretPrefix), env...), recipientPubB64)
+	return sealForRecipientRaw(append([]byte(signedSecretPrefix), env...), recipientPubB64, recipientKemB64)
 }
 
 var errUnsignedSecret = errors.New("secret is not signed")
@@ -341,11 +342,11 @@ func secretReseal(call policyCall, vaultKey ed25519.PrivateKey, dev ssh.Signer, 
 				}
 				s := SignedSecret{Account: st.Account, SecretID: w.SecretID, Name: meta.Label, Value: value,
 					Recipient: machineKeyFP(ed25519.PublicKey(raw)), Issued: now.Unix()}
-				enc, err := sealSignedSecret(dev, s, r.PublicKey)
+				enc, err := sealSignedSecret(dev, s, r.PublicKey, r.Kem)
 				if err != nil {
 					return 0, 0, err
 				}
-				m, err := sealForKey(string(mj), r.PublicKey)
+				m, err := sealForRecipientRaw(mj, r.PublicKey, r.Kem)
 				if err != nil {
 					return 0, 0, err
 				}
@@ -469,6 +470,7 @@ func orgSecretReseal(call policyCall, orgPriv ed25519.PrivateKey, dev ssh.Signer
 				Keys      []struct {
 					KeyID     string `json:"key_id"`
 					PublicKey string `json:"public_key"`
+					Kem       string `json:"kem_public_key"` // pq=1 machine key → seal v2
 				} `json:"keys"`
 			} `json:"machines"`
 		}
@@ -520,12 +522,12 @@ func orgSecretReseal(call policyCall, orgPriv ed25519.PrivateKey, dev ssh.Signer
 				fp := machineKeyFP(ed25519.PublicKey(raw))
 				for _, s := range secrets {
 					enc, err := sealSignedSecret(dev, SignedSecret{Account: st.Account, SecretID: s.id, Name: s.meta.Label,
-						Value: s.value, Recipient: fp, Issued: now.Unix()}, k.PublicKey)
+						Value: s.value, Recipient: fp, Issued: now.Unix()}, k.PublicKey, k.Kem)
 					if err != nil {
 						return r, err
 					}
 					mj, _ := json.Marshal(s.meta)
-					meta, err := sealForKey(string(mj), k.PublicKey)
+					meta, err := sealForRecipientRaw(mj, k.PublicKey, k.Kem)
 					if err != nil {
 						return r, err
 					}
