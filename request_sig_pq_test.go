@@ -85,6 +85,12 @@ func TestZZEmitHybridGuardFixture(t *testing.T) {
 		"user_b_as_a":     sign(b, ka.PublicKey+"|1700000000"), // key B signing A's message: refused under A
 		"user_a_other_ts": sign(a, ka.PublicKey+"|1700000001"),
 	}
+	// addMyVaultKey proof: A (pq=1) adds B, signed by the CLI's own setAddKeySigs.
+	af := url.Values{}
+	if err := setAddKeySigs(af, a, kb.PublicKey, "1700000000"); err != nil {
+		t.Fatal(err)
+	}
+	fx["add_key_a"] = reqFx{"p3sig-add-key|" + kb.PublicKey + "|1700000000", af.Get("add_sig"), af.Get("add_sig_pq")}
 	j, _ := json.MarshalIndent(fx, "", " ")
 	if err := os.WriteFile(out, j, 0o644); err != nil {
 		t.Fatal(err)

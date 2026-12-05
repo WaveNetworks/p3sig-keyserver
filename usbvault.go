@@ -401,10 +401,11 @@ func addVaultKey(call policyCall, old, newKey ed25519.PrivateKey, label string, 
 	var r struct {
 		KeyID string `json:"key_id"`
 	}
-	if err := call("addMyVaultKey", url.Values{
-		"new_public_key": {newPub}, "label": {label}, "add_ts": {ts},
-		"add_sig": {base64.StdEncoding.EncodeToString(ed25519.Sign(old, []byte("p3sig-add-key|"+newPub+"|"+ts)))},
-	}, &r); err != nil {
+	form := url.Values{"new_public_key": {newPub}, "label": {label}, "add_ts": {ts}}
+	if err := setAddKeySigs(form, old, newPub, ts); err != nil {
+		return 0, err
+	}
+	if err := call("addMyVaultKey", form, &r); err != nil {
 		return 0, err
 	}
 	work := func() ([]resealWork, error) {
@@ -497,4 +498,17 @@ func usbSigner(spec string) (ssh.Signer, error) {
 		return nil, err
 	}
 	return ssh.NewSignerFromKey(key)
+}
+
+// setAddKeySigs signs "p3sig-add-key|<new key>|<ts>" with the old key twice: add_sig (Ed25519,
+// what a pq=0 key is checked on) and add_sig_pq (the §4.4 hybrid, which p3sig.com requires once
+// the old key is post-quantum, pq=1, and refuses Ed25519 alone).
+func setAddKeySigs(form url.Values, old ed25519.PrivateKey, newPub, ts string) error {
+	f := url.Values{}
+	if err := setRequestSigs(f, old, []byte("p3sig-add-key|"+newPub+"|"+ts)); err != nil {
+		return err
+	}
+	form.Set("add_sig", f.Get("signature"))
+	form.Set("add_sig_pq", f.Get("signature_pq"))
+	return nil
 }

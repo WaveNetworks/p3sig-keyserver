@@ -33,6 +33,11 @@ func TestAddVaultKey(t *testing.T) {
 			if !ed25519.Verify(old.Public().(ed25519.PublicKey), []byte("p3sig-add-key|"+newPub+"|"+extra.Get("add_ts")), sig) {
 				return errors.New("bad add_sig")
 			}
+			hs, _ := NewHybridSigner(old.Seed())
+			pq, _ := base64.StdEncoding.DecodeString(extra.Get("add_sig_pq"))
+			if VerifyHybrid(hs.PublicKey(), []byte("p3sig-add-key|"+newPub+"|"+extra.Get("add_ts")), pq) != nil {
+				return errors.New("bad add_sig_pq")
+			}
 			return json.Unmarshal([]byte(`{"key_id":"k-new"}`), v)
 		case "getResealWork":
 			work := []map[string]any{}
