@@ -76,6 +76,16 @@ func main() {
 			rest = os.Args[3:]
 		}
 		err = cmdEnrollToken(sub, parseFlags(rest))
+	case "machine":
+		sub := ""
+		if len(os.Args) > 2 {
+			sub = os.Args[2]
+		}
+		rest := []string{}
+		if len(os.Args) > 3 {
+			rest = os.Args[3:]
+		}
+		err = cmdMachine(sub, parseFlags(rest))
 	case "server":
 		if len(os.Args) < 3 || os.Args[2] != "up" {
 			err = fmt.Errorf("usage: p3sig server up")
@@ -758,6 +768,10 @@ GETTING STARTED
                              admin approves it. Token also via $P3SIG_ENROLL_TOKEN.
   p3sig enroll-token create --name N [--org] [--max-uses N] [--hours H] [--labels a,b]
                              Make a reusable enrollment token (needs p3sig login).
+  p3sig machine waiting      List machines enrolled by token, waiting for approval.
+  p3sig machine approve --bundle B (--all-waiting | --machines ID,ID) [--with DEVICE]
+                             One-touch batch grant: seal the bundle to every waiting
+                             machine's key and approve them (1000 per server call).
   p3sig server up            Turnkey server: enroll if needed, pull SSH trust files,
                              offer to wire sshd + install a refresh service.
 
