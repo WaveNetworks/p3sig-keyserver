@@ -102,6 +102,9 @@ type SignedPolicy struct {
 	// pin of an agent that has not walked yet. Old agents ignore these fields.
 	RootChain       []signedHandover `json:"root_chain,omitempty"`
 	RootChainOrigin *rootOrigin      `json:"root_chain_origin,omitempty"`
+
+	// Signed key-server allowlist (task #2983, keyserver_policy.go). Agents ignore it.
+	KeyserverAllowlist *signedBlob `json:"keyserver_allowlist,omitempty"`
 }
 
 type rootOrigin struct {

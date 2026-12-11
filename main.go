@@ -996,6 +996,12 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
   p3sig keyserver serve [--config FILE] [--listen ADDR]
                              Unlock bundle keys for allowlisted apps
                              (default ~/.p3sig/keyserver.json, 127.0.0.1:8787).
+  p3sig keyserver policy apply --file BUNDLE.json [--root FP] [--config FILE]
+                             Install the allowlist signed by your policy root (from the
+                             Apps page). --root pins the root the first time; after that a
+                             hand-edited "apps" block in keyserver.json is ignored.
+  p3sig keyserver policy show [--config FILE]
+                             Trust root, signed allowlist version, which app may unlock from where.
   p3sig keyserver seal --pub B64 [--pub B64] --in values.json --out cache.enc
                              Encrypt an app's values to one or more key servers.
 

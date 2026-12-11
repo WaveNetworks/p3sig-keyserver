@@ -1,0 +1,370 @@
+package main
+
+// Signed key-server allowlist (task #2983 step 1).
+//
+// Until now keyserver.json carried the list of apps the key server unwraps for,
+// typed in by hand. Nothing tied that list to the owner's p3sig account: whoever
+// could edit the file could add an app. Now the allowlist is a blob signed the
+// same way as machine policies (docs/signed-policy.md): a device the account's
+// policy root delegated signs it, the server only stores it, and the key server
+// pins the root (same pin + handover chain the agents use) and verifies:
+//
+//	root pin → handover chain → revocations → delegation → signature →
+//	account → this key server's id → version ≥ last applied → expiry.
+//
+// Once a root is pinned, `apps` in keyserver.json is IGNORED (logged loudly):
+// the only way to change who can unlock is a newer signed allowlist, which needs
+// the owner's signing device. keyserver.json keeps local settings only (listen
+// label, events file, client-ip header).
+//
+// Files, next to keyserver.json:
+//
+//	keyserver-policy.json        the signed bundle last applied (SignedPolicy with keyserver_allowlist)
+//	keyserver-policy-state.json  the pin, root handover position, versions (policyState)
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+const (
+	ctxKSAllowlist     = "p3sig-keyserver-allowlist-v1\n"
+	ksPolicyFile       = "keyserver-policy.json"
+	ksPolicyStateFile  = "keyserver-policy-state.json"
+	ksPolicyFileMode   = 0o644 // app public keys and IPs only; the service user must read it
+	ksMaxAllowlistApps = 256
+)
+
+// KeyserverAllowlist: who may ask THIS key server to unwrap. Signed by a device
+// the account's root delegated (the daily dongle), so it changes only when the
+// owner signs.
+type KeyserverAllowlist struct {
+	Account string           `json:"account"` // "user:<id>"
+	Server  string           `json:"server"`  // ksServerID of this key server's chip point
+	Label   string           `json:"label,omitempty"`
+	Version int64            `json:"version"`
+	Issued  int64            `json:"issued"`
+	Expires int64            `json:"expires,omitempty"` // 0 = until replaced
+	Apps    map[string]ksApp `json:"apps"`              // opaque app id → app key + allowed IPs
+}
+
+func signKSAllowlist(device ssh.Signer, a KeyserverAllowlist) (signedBlob, error) {
+	return signBlob(device, ctxKSAllowlist, a)
+}
+
+func validateKSApps(where string, apps map[string]ksApp) error {
+	if len(apps) > ksMaxAllowlistApps {
+		return fmt.Errorf("%s: %d apps (max %d)", where, len(apps), ksMaxAllowlistApps)
+	}
+	for id, a := range apps {
+		if id == "" {
+			return fmt.Errorf("%s: empty app id", where)
+		}
+		if k, err := base64.StdEncoding.DecodeString(a.Key); err != nil || len(k) != 32 {
+			return fmt.Errorf("%s: app %q: key is not a base64 Ed25519 public key", where, id)
+		}
+		for _, ip := range a.IPs {
+			if !validIP(ip) {
+				return fmt.Errorf("%s: app %q: %q is not an IP address", where, id, ip)
+			}
+		}
+	}
+	return nil
+}
+
+// ksAllowlistAccount reads the account before the signature is checked, only to
+// walk the root chain; the blob itself is verified under the reached root.
+func ksAllowlistAccount(sp *SignedPolicy) string {
+	if sp.KeyserverAllowlist == nil {
+		return ""
+	}
+	raw, _ := base64.StdEncoding.DecodeString(sp.KeyserverAllowlist.Payload)
+	var v struct {
+		Account string `json:"account"`
+	}
+	_ = json.Unmarshal(raw, &v)
+	return v.Account
+}
+
+// verifyKSAllowlist verifies sp.KeyserverAllowlist for the key server `server`
+// under pin and the last accepted state. It returns the allowlist and the state
+// to persist. Every failure returns an error and nothing to apply.
+func verifyKSAllowlist(sp *SignedPolicy, pin, server string, st policyState, now time.Time) (*KeyserverAllowlist, policyState, error) {
+	if sp == nil || sp.KeyserverAllowlist == nil || sp.KeyserverAllowlist.Payload == "" {
+		return nil, st, errors.New("no keyserver_allowlist in the bundle")
+	}
+	if pin == "" {
+		return nil, st, errors.New("no root pinned (p3sig keyserver policy apply --root <your policy root fingerprint>)")
+	}
+	pin, st2, err := followRootChain(sp, pin, st, ksAllowlistAccount(sp), now)
+	if err != nil {
+		return nil, st, fmt.Errorf("root chain: %w", err)
+	}
+	root, revoked, err := verifyRootAndRevocations(sp, pin, st2)
+	if err != nil {
+		return nil, st, err
+	}
+	signer, err := parseKey(sp.Signer)
+	if err != nil {
+		return nil, st, fmt.Errorf("signer key: %w", err)
+	}
+	signerFP := ssh.FingerprintSHA256(signer)
+	if revoked[signerFP] {
+		return nil, st, fmt.Errorf("signing device %s has been revoked", signerFP)
+	}
+	accounts, err := liveDelegations(root, sp.Chain, signerFP, now)
+	if err != nil {
+		return nil, st, err
+	}
+	var a KeyserverAllowlist
+	if err := openSignedBlob(signer, ctxKSAllowlist, *sp.KeyserverAllowlist, &a); err != nil {
+		return nil, st, fmt.Errorf("allowlist: %w", err)
+	}
+	if err := policyPQ(sp, pin, ctxKSAllowlist, *sp.KeyserverAllowlist); err != nil {
+		return nil, st, fmt.Errorf("allowlist: %w", err)
+	}
+	if !accounts[a.Account] {
+		return nil, st, fmt.Errorf("device %s is not delegated for account %q", signerFP, a.Account)
+	}
+	if a.Server != server {
+		return nil, st, fmt.Errorf("allowlist is for key server %q, this one is %q", a.Server, server)
+	}
+	if err := checkPolicyVersion(a.Version, sp.KeyserverAllowlist.Payload, st2); err != nil {
+		return nil, st, fmt.Errorf("allowlist %w", err)
+	}
+	if a.Expires != 0 && now.Unix() >= a.Expires {
+		return nil, st, fmt.Errorf("allowlist v%d expired %s", a.Version, time.Unix(a.Expires, 0).UTC().Format(time.RFC3339))
+	}
+	if a.Apps == nil {
+		a.Apps = map[string]ksApp{}
+	}
+	if err := validateKSApps("allowlist", a.Apps); err != nil {
+		return nil, st, err
+	}
+	next := st2
+	next.RootFP = pin
+	if next.RootOrigin == "" {
+		next.RootOrigin = pin
+	}
+	next.Version = a.Version
+	next.PolicyHash = policyPayloadHash(sp.KeyserverAllowlist.Payload)
+	next.Format = "keyserver"
+	if sp.Revocations != nil {
+		var r Revocations
+		if b, err := base64.StdEncoding.DecodeString(sp.Revocations.Payload); err == nil && json.Unmarshal(b, &r) == nil {
+			next.RevocationsVersion = r.Version
+		}
+	}
+	return &a, next, nil
+}
+
+func ksPolicyPaths(configPath string) (bundle, state string) {
+	d := filepath.Dir(configPath)
+	return filepath.Join(d, ksPolicyFile), filepath.Join(d, ksPolicyStateFile)
+}
+
+func loadKSPolicyState(path string) (policyState, error) {
+	var st policyState
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, fmt.Errorf("%s: %w", path, err)
+	}
+	return st, nil
+}
+
+// ksResolveApps sets cfg.Apps from the signed allowlist when a root is pinned.
+// Not pinned: the hand-edited list is used, with a warning (legacy, until the
+// owner applies the first signed allowlist). Pinned: hand-added apps are
+// ignored, and a missing or failing signed allowlist means NO apps (fail closed).
+func ksResolveApps(cfg *ksConfig, configPath, server string, now time.Time) error {
+	bundlePath, statePath := ksPolicyPaths(configPath)
+	st, err := loadKSPolicyState(statePath)
+	if err != nil {
+		cfg.Apps = map[string]ksApp{}
+		return fmt.Errorf("policy state unreadable, serving NO apps: %w", err)
+	}
+	if st.RootFP == "" {
+		if len(cfg.Apps) > 0 {
+			log.Printf("keyserver: WARNING allowlist is hand-edited in %s and not signed by your policy root; apply a signed one: p3sig keyserver policy apply --root <fp> --file <bundle>", configPath)
+		}
+		return nil
+	}
+	if n := len(cfg.Apps); n > 0 {
+		log.Printf("keyserver: IGNORING %d hand-added app(s) in %s: root %s is pinned, only the signed allowlist counts", n, configPath, st.RootFP)
+	}
+	cfg.Apps = map[string]ksApp{}
+	b, err := os.ReadFile(bundlePath)
+	if err != nil {
+		return fmt.Errorf("root pinned but no signed allowlist (%v): serving NO apps", err)
+	}
+	var sp SignedPolicy
+	if err := json.Unmarshal(b, &sp); err != nil {
+		return fmt.Errorf("%s: %w: serving NO apps", bundlePath, err)
+	}
+	a, _, err := verifyKSAllowlist(&sp, st.RootFP, server, st, now)
+	if err != nil {
+		return fmt.Errorf("signed allowlist REFUSED (%v): serving NO apps", err)
+	}
+	cfg.Apps = a.Apps
+	log.Printf("keyserver: signed allowlist v%d (%s, root %s): %d app(s)", a.Version, a.Account, st.RootFP, len(a.Apps))
+	return nil
+}
+
+// ─── CLI: p3sig keyserver policy apply | show ───────────────────────────────
+
+func cmdKeyserverPolicy(args []string) error {
+	if len(args) < 1 {
+		return errors.New("keyserver policy needs a subcommand: apply | show")
+	}
+	f := parseFlags(args[1:])
+	path, err := ksConfigPath(f)
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "apply":
+		return cmdKeyserverPolicyApply(f, path, os.Stdout)
+	case "show":
+		return cmdKeyserverPolicyShow(f, path, os.Stdout)
+	}
+	return fmt.Errorf("unknown keyserver policy subcommand %q", args[0])
+}
+
+// ksLocalServerID: this key server's id from its chip key (or --server for an
+// offline check; serve always re-verifies with the chip's real id).
+func ksLocalServerID(f map[string]string, cfg *ksConfig) (string, error) {
+	if s := f["server"]; s != "" {
+		return s, nil
+	}
+	ks, err := openKeystore()
+	if err != nil {
+		return "", err
+	}
+	point, err := ks.CreateAgreementKey(cfg.Label)
+	if err != nil {
+		return "", fmt.Errorf("chip key %q: %w (run: p3sig keyserver init)", cfg.Label, err)
+	}
+	return ksServerID(point), nil
+}
+
+func cmdKeyserverPolicyApply(f map[string]string, configPath string, out io.Writer) error {
+	src := f["file"]
+	if src == "" || src == "true" {
+		return errors.New("usage: p3sig keyserver policy apply --file BUNDLE.json [--root SHA256:…|P3PQ…] [--config FILE]")
+	}
+	var b []byte
+	var err error
+	if src == "-" {
+		b, err = io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	} else {
+		b, err = os.ReadFile(src)
+	}
+	if err != nil {
+		return err
+	}
+	cfg, err := loadKSConfig(configPath)
+	if err != nil {
+		return err
+	}
+	bundlePath, statePath := ksPolicyPaths(configPath)
+	st, err := loadKSPolicyState(statePath)
+	if err != nil {
+		return err
+	}
+	pin := st.RootFP
+	if r := f["root"]; r != "" && r != "true" {
+		if st.RootFP != "" && r != st.RootFP && r != st.RootOrigin {
+			return fmt.Errorf("root %s is already pinned; a different root is refused (a new root comes through a signed handover)", st.RootFP)
+		}
+		if st.RootFP == "" {
+			pin = r
+		}
+	}
+	if pin == "" {
+		return errors.New("no root pinned yet: pass --root with the policy root fingerprint shown on p3sig.com (SSH Access / Apps)")
+	}
+	var sp SignedPolicy
+	if err := json.Unmarshal(b, &sp); err != nil {
+		return fmt.Errorf("bundle: %w", err)
+	}
+	server, err := ksLocalServerID(f, cfg)
+	if err != nil {
+		return err
+	}
+	a, next, err := verifyKSAllowlist(&sp, pin, server, st, time.Now())
+	if err != nil {
+		return fmt.Errorf("REFUSED, nothing changed: %w", err)
+	}
+	if err := writeFileAtomic(bundlePath, b, ksPolicyFileMode); err != nil {
+		return err
+	}
+	sb, _ := json.MarshalIndent(next, "", "  ")
+	if err := writeFileAtomic(statePath, append(sb, '\n'), ksPolicyFileMode); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "applied signed allowlist v%d for %s (root %s): %d app(s)\n", a.Version, a.Account, next.RootFP, len(a.Apps))
+	if len(cfg.Apps) > 0 {
+		fmt.Fprintf(out, "note: %d hand-added app(s) in %s are now ignored; remove the \"apps\" block\n", len(cfg.Apps), configPath)
+	}
+	fmt.Fprintln(out, "reload the key server to use it: systemctl reload p3sig-keyserver (SIGHUP)")
+	return nil
+}
+
+func cmdKeyserverPolicyShow(f map[string]string, configPath string, out io.Writer) error {
+	cfg, err := loadKSConfig(configPath)
+	if err != nil {
+		return err
+	}
+	_, statePath := ksPolicyPaths(configPath)
+	st, err := loadKSPolicyState(statePath)
+	if err != nil {
+		return err
+	}
+	if st.RootFP == "" {
+		fmt.Fprintf(out, "trust root: NONE pinned. The allowlist is the hand-edited one in %s (%d app(s)).\n", configPath, len(cfg.Apps))
+		fmt.Fprintln(out, "Anyone who can edit that file can add an app. Pin your root: p3sig keyserver policy apply --root <fp> --file <bundle>")
+		return nil
+	}
+	server, err := ksLocalServerID(f, cfg)
+	if err != nil {
+		server = "(chip unavailable: " + err.Error() + ")"
+	}
+	res := *cfg
+	if err := ksResolveApps(&res, configPath, server, time.Now()); err != nil {
+		fmt.Fprintf(out, "trust root: %s (handover v%d)\nSTATUS: %v\n", st.RootFP, st.RootVersion, err)
+		return nil
+	}
+	fmt.Fprintf(out, "trust root: %s (handover v%d)\nkey server: %s\nsigned allowlist: v%d\n", st.RootFP, st.RootVersion, server, st.Version)
+	ids := make([]string, 0, len(res.Apps))
+	for id := range res.Apps {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		ips := "ANY address"
+		if a := res.Apps[id]; len(a.IPs) > 0 {
+			ips = fmt.Sprint(a.IPs)
+		}
+		fmt.Fprintf(out, "  app %s may unlock from %s\n", id, ips)
+	}
+	if len(cfg.Apps) > 0 {
+		fmt.Fprintf(out, "ignored: %d hand-added app(s) in %s\n", len(cfg.Apps), configPath)
+	}
+	return nil
+}

@@ -72,8 +72,9 @@ const (
 	ksRatePerMin   = 30
 )
 
-// ksConfig is the key server's allowlist. Apps are added by hand for now; a
-// later version pulls them from p3sig.com.
+// ksConfig holds the key server's local settings. Apps is the allowlist in
+// effect: once a policy root is pinned it comes ONLY from the signed allowlist
+// (keyserver_policy.go, task #2983) and any "apps" typed into the file is ignored.
 type ksConfig struct {
 	Label string `json:"label"`
 	// ClientIPHeader names the header the local proxy (Tailscale Funnel,
@@ -114,22 +115,17 @@ func loadKSConfig(path string) (*ksConfig, error) {
 	if c.Label == "" {
 		c.Label = ksDefaultLabel
 	}
-	for id, a := range c.Apps {
-		if k, err := base64.StdEncoding.DecodeString(a.Key); err != nil || len(k) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("%s: app %q: key is not a base64 Ed25519 public key", path, id)
-		}
-		for _, ip := range a.IPs {
-			if net.ParseIP(ip) == nil {
-				return nil, fmt.Errorf("%s: app %q: %q is not an IP address", path, id, ip)
-			}
-		}
+	if err := validateKSApps(path, c.Apps); err != nil {
+		return nil, err
 	}
 	return &c, nil
 }
 
+func validIP(ip string) bool { return net.ParseIP(ip) != nil }
+
 func cmdKeyserver(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("keyserver needs a subcommand: init | serve | seal | stats")
+		return fmt.Errorf("keyserver needs a subcommand: init | serve | seal | stats | policy")
 	}
 	f := parseFlags(args[1:])
 	switch args[0] {
@@ -141,6 +137,8 @@ func cmdKeyserver(args []string) error {
 		return cmdKeyserverSeal(args[1:])
 	case "stats":
 		return cmdKeyserverStats(f)
+	case "policy":
+		return cmdKeyserverPolicy(args[1:])
 	}
 	return fmt.Errorf("unknown keyserver subcommand %q", args[0])
 }
@@ -229,9 +227,13 @@ func cmdKeyserverServe(f map[string]string) error {
 	if addr == "" {
 		addr = ksDefaultAddr
 	}
+	serverID := ksServerID(point)
+	if err := ksResolveApps(cfg, path, serverID, time.Now()); err != nil {
+		log.Printf("keyserver: %v", err)
+	}
 	s := newKeyServer(cfg, ks)
 	s.mlkem = dk
-	s.id = ksServerID(point)
+	s.id = serverID
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
