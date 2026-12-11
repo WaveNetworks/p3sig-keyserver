@@ -576,6 +576,9 @@ func cmdSecretSet(f map[string]string, name string) error {
 		return fmt.Errorf("usage: p3sig secret set NAME [--type personal|developer] [--provider P] [--bundle ID]\n" +
 			"the value is read from stdin (echo -n VALUE | p3sig secret set NAME) or prompted")
 	}
+	if err := checkSecretName(name); err != nil {
+		return err
+	}
 	apiBase, keyPath, err := resolveIdentity(f)
 	if err != nil {
 		return err

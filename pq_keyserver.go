@@ -28,6 +28,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,7 @@ func ksLoadMLKEM(path string, point []byte, agree func(peer []byte) ([]byte, err
 		if err != nil {
 			return nil, fmt.Errorf("chip point: %w", err)
 		}
-		seed := dk.Bytes()
+		seed := ksSeedPlain(dk.Bytes())
 		defer zero(seed)
 		w, err := WrapECDH(seed, pub)
 		if err != nil {
@@ -86,12 +87,98 @@ func ksLoadMLKEM(path string, point []byte, agree func(peer []byte) ([]byte, err
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	seed, err := UnwrapECDH(w, agree)
+	plain, err := UnwrapECDH(w, agree)
 	if err != nil {
 		return nil, fmt.Errorf("%s does not open with this chip: %w", path, err)
 	}
-	defer zero(seed)
-	return mlkem.NewDecapsulationKey768(seed)
+	defer zero(plain)
+	if strings.HasPrefix(string(plain), ksSeedMagic) {
+		return mlkem.NewDecapsulationKey768(plain[len(ksSeedMagic):])
+	}
+	// Legacy file (task #2982 item 1): the bare seed was a plain scheme-1 wrap, which
+	// /v1/unwrap would open for any allowlisted app. Re-seal it domain-separated.
+	dk, err := mlkem.NewDecapsulationKey768(plain)
+	if err != nil {
+		return nil, err
+	}
+	if pub, perr := ecdh.P256().NewPublicKey(point); perr == nil {
+		tagged := ksSeedPlain(plain)
+		if nw, werr := WrapECDH(tagged, pub); werr == nil {
+			tmp := path + ".tmp"
+			if os.WriteFile(tmp, []byte(base64.StdEncoding.EncodeToString(nw)+"\n"), 0o600) == nil && os.Rename(tmp, path) == nil {
+				log.Printf("keyserver: re-sealed %s with the seed tag (task #2982); delete any old copies of this file", path)
+			}
+		}
+		zero(tagged)
+	}
+	return dk, nil
+}
+
+// ─── wrap binding (task #2982 item 1) ───────────────────────────────────────
+//
+// A wrap is an encryption TO the key server, so anyone can make one, but nobody can
+// change what an existing one holds. The plaintext therefore carries who it is for:
+//
+//	bound  = "P3KSB1" ‖ u8 len(app) ‖ app ‖ server id (16) ‖ bundle key (32)
+//	seed   = "P3KS-MLKEM-SEED1" ‖ ML-KEM seed (64)   (keyserver-<label>.mlkem only)
+//
+// /v1/unwrap returns the key of a bound wrap only to the app named inside it, on the
+// server named inside it, and never returns a seed. An unbound (legacy) wrap is
+// accepted only while exactly ONE app is allowlisted (so there is no other app to
+// steal it) and only if it holds exactly a 32-byte key.
+
+const (
+	ksBindMagic = "P3KSB1"
+	ksSeedMagic = "P3KS-MLKEM-SEED1"
+	ksKeyLen    = 32
+)
+
+func ksSeedPlain(seed []byte) []byte {
+	return append([]byte(ksSeedMagic), seed...)
+}
+
+// ksBind builds the bound plaintext for app on the key server sid.
+func ksBind(app, sid string, key []byte) ([]byte, error) {
+	if app == "" || len(app) > 255 || len(sid) != 16 || len(key) != ksKeyLen {
+		return nil, fmt.Errorf("bind: app must be 1-255 bytes, server id 16, key %d", ksKeyLen)
+	}
+	b := append([]byte(ksBindMagic), byte(len(app)))
+	b = append(b, app...)
+	b = append(b, sid...)
+	return append(b, key...), nil
+}
+
+// ksUnbind checks an opened wrap against the requesting app and this server and
+// returns the bundle key. apps = how many apps are allowlisted now.
+func ksUnbind(plain []byte, app, sid string, apps int) ([]byte, error) {
+	if strings.HasPrefix(string(plain), ksSeedMagic) {
+		return nil, errors.New("not a bundle wrap")
+	}
+	if !strings.HasPrefix(string(plain), ksBindMagic) {
+		if len(plain) != ksKeyLen {
+			return nil, errors.New("not a bundle wrap")
+		}
+		if apps != 1 {
+			return nil, errors.New("unbound wrap refused while more than one app is allowlisted (re-seal with --app)")
+		}
+		return plain, nil
+	}
+	rest := plain[len(ksBindMagic):]
+	if len(rest) < 1 {
+		return nil, errors.New("short bound wrap")
+	}
+	n := int(rest[0])
+	rest = rest[1:]
+	if len(rest) != n+16+ksKeyLen {
+		return nil, errors.New("bad bound wrap length")
+	}
+	if string(rest[:n]) != app {
+		return nil, errors.New("wrap is bound to another app")
+	}
+	if string(rest[n:n+16]) != sid {
+		return nil, errors.New("wrap is bound to another key server")
+	}
+	return rest[n+16:], nil
 }
 
 // ksHybridPub is what `keyserver init` prints and `keyserver seal --pub` takes.

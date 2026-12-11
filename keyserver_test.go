@@ -56,7 +56,8 @@ func newKSFixture(t *testing.T) *ksFixture {
 		return chip.ECDH(p)
 	}
 	f.values = []byte(`{"STRIPE_SECRET_KEY":"sk_test_123","SMTP_PASSWORD":"hunter2"}`)
-	f.bundle, err = sealKSBundle(f.values, [][]byte{chip.PublicKey().Bytes()})
+	s.id = ksServerID(chip.PublicKey().Bytes())
+	f.bundle, err = sealKSBundle(f.values, [][]byte{chip.PublicKey().Bytes()}, "pilot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,11 +182,23 @@ func TestKeyserverClientIPHeader(t *testing.T) {
 	// From loopback (the local proxy) the header is believed.
 	r := httptest.NewRequest(http.MethodPost, "/v1/unwrap", bytes.NewReader(body))
 	r.RemoteAddr = "127.0.0.1:5000"
-	r.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
+	r.Header.Set("X-Forwarded-For", "10.0.0.1, 203.0.113.7")
 	w := httptest.NewRecorder()
 	f.srv.handleUnwrap(w, r)
 	if w.Code != 200 {
 		t.Fatalf("via proxy: %d", w.Code)
+	}
+
+	// A client-supplied LEFT entry is not believed (task #2982 item 4): the proxy appends.
+	reqS, _ := f.request(t, f.now.Unix())
+	body, _ = json.Marshal(reqS)
+	r = httptest.NewRequest(http.MethodPost, "/v1/unwrap", bytes.NewReader(body))
+	r.RemoteAddr = "127.0.0.1:5000"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7, 198.51.100.9")
+	w = httptest.NewRecorder()
+	f.srv.handleUnwrap(w, r)
+	if w.Code != 403 {
+		t.Fatalf("spoofed left XFF entry: %d", w.Code)
 	}
 
 	// From anywhere else it is ignored.

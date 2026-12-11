@@ -61,7 +61,7 @@ Keep the files fresh with `p3sig agent run … --interval 300` (a systemd servic
 | `p3sig secrets pull --url --machine --key [--bundle]` | Unseal granted secrets → `KEY=VALUE` |
 | `p3sig exec … -- CMD [args]` | Inject those secrets into `CMD`'s environment and run it |
 | `p3sig setup [--label NAME] [--show] [--delete]` | Create/show/delete a chip-backed SSH **client** key; print its OpenSSH public key |
-| `p3sig ssh-agent [--label NAME] [--bind PATH]` | Run an ssh-agent serving the chip key (biometric prompt per signature) |
+| `p3sig ssh-agent [--label NAME] [--bind PATH]` | Run an ssh-agent serving the chip key (macOS/Windows: biometric prompt per signature; **Linux TPM: no per-signature prompt** — it signs for any client of its socket, so never forward it with `ssh -A` and keep policy-signing keys out of it, see docs/security-2982.md) |
 
 `--out` defaults to `/etc/p3sig/ssh`. KRL compilation shells out to `ssh-keygen` (already
 present wherever OpenSSH is).

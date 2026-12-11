@@ -194,6 +194,7 @@ type keyServer struct {
 	now   func() time.Time
 	agree func(label string, peer []byte) ([]byte, error)
 	mlkem *mlkem.DecapsulationKey768 // chip-sealed local ML-KEM key (nil = classical only)
+	id    string                     // ksServerID of the chip point; bound wraps must name it
 }
 
 func cmdKeyserverServe(f map[string]string) error {
@@ -230,6 +231,7 @@ func cmdKeyserverServe(f map[string]string) error {
 	}
 	s := newKeyServer(cfg, ks)
 	s.mlkem = dk
+	s.id = ksServerID(point)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
@@ -295,7 +297,10 @@ func (s *keyServer) clientIP(r *http.Request) string {
 	}
 	if h := s.cfg().ClientIPHeader; h != "" {
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-			if v := strings.TrimSpace(strings.Split(r.Header.Get(h), ",")[0]); v != "" {
+			// Right-most entry (task #2982 item 4): Cloudflare, nginx and Funnel APPEND
+			// the address they saw, so the left entries are whatever the client sent.
+			parts := strings.Split(r.Header.Get(h), ",")
+			if v := strings.TrimSpace(parts[len(parts)-1]); v != "" {
 				return v
 			}
 		}
@@ -528,12 +533,16 @@ func (s *keyServer) unwrap(req ksRequest, ip string) ([]byte, error) {
 	}
 
 	s.chip.Lock()
-	bundleKey, err := ksUnwrapAny(wrap, s.mlkem, func(eph []byte) ([]byte, error) { return s.agree(s.cfg().Label, eph) })
+	plain, err := ksUnwrapAny(wrap, s.mlkem, func(eph []byte) ([]byte, error) { return s.agree(s.cfg().Label, eph) })
 	s.chip.Unlock()
 	if err != nil {
 		return nil, ksRefusal{http.StatusForbidden, "wrap does not open with this key server's chip: " + err.Error()}
 	}
-	defer zero(bundleKey)
+	defer zero(plain)
+	bundleKey, err := ksUnbind(plain, req.App, s.id, len(s.cfg().Apps))
+	if err != nil {
+		return nil, ksRefusal{http.StatusForbidden, err.Error()}
+	}
 	if len(reply) == xwingPubLen {
 		return SealV2(reply, bundleKey)
 	}
@@ -597,7 +606,9 @@ func ksServerID(point []byte) string {
 	return base64.RawURLEncoding.EncodeToString(h[:])[:16]
 }
 
-func sealKSBundle(values []byte, points [][]byte) (*ksBundle, error) {
+// sealKSBundle wraps the bundle key to every key server; app != "" binds each wrap
+// to that app and server (task #2982), which every new bundle should do.
+func sealKSBundle(values []byte, points [][]byte, app string) (*ksBundle, error) {
 	key := make([]byte, chacha20poly1305.KeySize)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
@@ -609,7 +620,16 @@ func sealKSBundle(values []byte, points [][]byte) (*ksBundle, error) {
 		if err != nil {
 			return nil, err
 		}
-		w, err := ksWrapFor(key, point, ek)
+		plain := key
+		if app != "" {
+			if plain, err = ksBind(app, ksServerID(point), key); err != nil {
+				return nil, err
+			}
+		}
+		w, err := ksWrapFor(plain, point, ek)
+		if app != "" {
+			zero(plain)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -630,7 +650,7 @@ func sealKSBundle(values []byte, points [][]byte) (*ksBundle, error) {
 
 func cmdKeyserverSeal(args []string) error {
 	var points [][]byte
-	var in, out string
+	var in, out, app string
 	for i := 0; i < len(args); i++ {
 		if i+1 >= len(args) {
 			return fmt.Errorf("%s needs a value", args[i])
@@ -646,13 +666,18 @@ func cmdKeyserverSeal(args []string) error {
 			in = args[i+1]
 		case "--out":
 			out = args[i+1]
+		case "--app":
+			app = args[i+1]
 		default:
 			return fmt.Errorf("unknown flag %s", args[i])
 		}
 		i++
 	}
 	if len(points) == 0 || in == "" || out == "" {
-		return fmt.Errorf("usage: p3sig keyserver seal --pub <b64> [--pub <b64>] --in values.json --out cache.enc")
+		return fmt.Errorf("usage: p3sig keyserver seal --app <app id> --pub <b64> [--pub <b64>] --in values.json --out cache.enc")
+	}
+	if app == "" {
+		fmt.Fprintln(os.Stderr, "WARNING: no --app: the wraps are UNBOUND and stop opening once a second app is allowlisted (task #2982)")
 	}
 	values, err := os.ReadFile(in)
 	if err != nil {
@@ -662,7 +687,7 @@ func cmdKeyserverSeal(args []string) error {
 	if err := json.Unmarshal(values, &check); err != nil {
 		return fmt.Errorf("%s must be a JSON object of NAME: value strings: %w", in, err)
 	}
-	b, err := sealKSBundle(values, points)
+	b, err := sealKSBundle(values, points, app)
 	if err != nil {
 		return err
 	}

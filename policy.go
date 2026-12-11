@@ -19,7 +19,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,6 +122,27 @@ type policyState struct {
 	RootVersion int64  `json:"root_version,omitempty"`
 	RootKey     string `json:"root_key,omitempty"`
 	RootPQ      string `json:"root_pq,omitempty"`
+
+	// PolicyHash (task #2982 item 11): sha256 of the applied payload, so the SAME
+	// version with different content is refused instead of accepted.
+	PolicyHash string `json:"policy_hash,omitempty"`
+}
+
+// policyPayloadHash is the hex sha256 of a signed payload.
+func policyPayloadHash(payload string) string {
+	h := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(h[:])
+}
+
+// checkPolicyVersion: strictly newer, or the identical payload at the same version.
+func checkPolicyVersion(v int64, payload string, st policyState) error {
+	if v < st.Version {
+		return fmt.Errorf("policy v%d is older than v%d already applied (replay)", v, st.Version)
+	}
+	if v == st.Version && st.PolicyHash != "" && policyPayloadHash(payload) != st.PolicyHash {
+		return fmt.Errorf("policy v%d differs from the v%d already applied; a change needs a higher version", v, st.Version)
+	}
+	return nil
 }
 
 var errStaleKRL = errors.New("signed KRL has expired — keeping the last good config")
@@ -216,8 +239,8 @@ func verifySignedPolicy(sp *SignedPolicy, rootFP string, st policyState, now tim
 	if !accounts[p.Account] {
 		return nil, fmt.Errorf("device %s is not delegated for account %q", signerFP, p.Account)
 	}
-	if p.Version < st.Version {
-		return nil, fmt.Errorf("policy v%d is older than v%d already applied (replay)", p.Version, st.Version)
+	if err := checkPolicyVersion(p.Version, sp.Policy.Payload, st); err != nil {
+		return nil, err
 	}
 	if p.KRLExpires == 0 || now.Unix() >= p.KRLExpires {
 		return &p, errStaleKRL
@@ -234,8 +257,10 @@ func verifySignedPolicy(sp *SignedPolicy, rootFP string, st policyState, now tim
 func nextState(sp *SignedPolicy, rootFP string, p *Policy, prev policyState) policyState {
 	st := policyState{RootFP: rootFP, Version: p.Version, KRLExpires: p.KRLExpires, RevocationsVersion: prev.RevocationsVersion, Format: prev.Format,
 		RootOrigin: prev.RootOrigin, RootVersion: prev.RootVersion, RootKey: prev.RootKey, RootPQ: prev.RootPQ}
+	st.PolicyHash = policyPayloadHash(sp.Policy.Payload)
 	if sp.AccountPolicy != nil && sp.AccountPolicy.Payload != "" {
 		st.Format = formatAccount
+		st.PolicyHash = policyPayloadHash(sp.AccountPolicy.Payload)
 	}
 	if sp.Revocations != nil {
 		var r Revocations

@@ -287,9 +287,16 @@ func agentPull(apiBase, machine string, key ed25519.PrivateKey, outDir string) e
 
 // signedFlags: --root SHA256:… pins the root (saved after the first verified
 // pull); --require-signed refuses unsigned policy even before that.
+// signedFlags returns the pinned root and whether signatures are mandatory. Once a
+// root is pinned they are by default (task #2982 item 2); --allow-unsigned /
+// P3SIG_ALLOW_UNSIGNED=1 is the explicit, temporary way back for unsigned secrets.
 func signedFlags(f map[string]string) (string, bool) {
-	return firstNonEmpty(f["root"], os.Getenv("P3SIG_ROOT")),
-		f["require-signed"] == "true" || os.Getenv("P3SIG_REQUIRE_SIGNED") == "1"
+	root := firstNonEmpty(f["root"], os.Getenv("P3SIG_ROOT"))
+	req := f["require-signed"] == "true" || os.Getenv("P3SIG_REQUIRE_SIGNED") == "1"
+	if root != "" && f["allow-unsigned"] != "true" && os.Getenv("P3SIG_ALLOW_UNSIGNED") != "1" {
+		req = true
+	}
+	return root, req
 }
 
 // agentPullWith pulls the sshd trust files. With a pinned root it uses the
@@ -323,6 +330,9 @@ func agentPullWith(apiBase, machine string, key ed25519.PrivateKey, outDir, root
 			p, verr := verifyPolicyAny(&sp, rootFP, machine, st, time.Now())
 			if verr != nil {
 				reportPolicyStatus(apiBase, machine, key, "refused", verr.Error(), st)
+				if ferr := failClosedIfStale(outDir, st, time.Now()); ferr != nil {
+					return fmt.Errorf("signed policy REJECTED: %v; %w", verr, ferr)
+				}
 				return fmt.Errorf("signed policy REJECTED, old config kept: %w", verr)
 			}
 			if err := writeSSHFiles(outDir, strings.Join(p.CAKeys, "\n"), p.Grants, p.KRLSpec); err != nil {
@@ -331,6 +341,7 @@ func agentPullWith(apiBase, machine string, key ed25519.PrivateKey, outDir, root
 			if err := savePolicyState(outDir, nextState(&sp, rootFP, p, st)); err != nil {
 				return err
 			}
+			_ = os.Remove(filepath.Join(outDir, "STALE"))
 			reportPolicyStatus(apiBase, machine, key, "applied", "", nextState(&sp, rootFP, p, st))
 			fmt.Printf("pulled signed policy v%d: %d CA(s), %d principal grant(s), valid until %s → %s\n", p.Version, len(p.CAKeys), len(p.Grants), time.Unix(p.KRLExpires, 0).UTC().Format(time.RFC3339), outDir)
 			return nil
@@ -338,6 +349,9 @@ func agentPullWith(apiBase, machine string, key ed25519.PrivateKey, outDir, root
 		if mandatory {
 			if err == nil {
 				err = fmt.Errorf("server returned no signed policy")
+			}
+			if ferr := failClosedIfStale(outDir, st, time.Now()); ferr != nil {
+				return fmt.Errorf("signed policy required (%v); %w", err, ferr)
 			}
 			return fmt.Errorf("signed policy required, old config kept: %w", err)
 		}
@@ -395,6 +409,65 @@ func writeSSHFiles(outDir, caKeys string, grants []PolicyGrant, krlSpec string) 
 		}
 		byUser[g.LoginUser][g.Principal] = true
 	}
+	if err := writePrincipalsSet(filepath.Join(outDir, "principals"), byUser); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(outDir, "trusted_user_ca_keys"), []byte(caKeys+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(krlPath+".tmp", krlPath)
+}
+
+// policyStaleGrace is how long past the last applied policy's KRL expiry the old CA,
+// KRL and principals stay live while no fresh signed policy can be applied.
+// P3SIG_STALE_GRACE (a Go duration) overrides it.
+const policyStaleGrace = 72 * time.Hour
+
+// failClosedIfStale (task #2982 item 5, freeze attack): when the server keeps
+// serving an expired policy, or none, the old trust must not stay live forever.
+// Past KRLExpires + grace it empties the CA file and the principals set, writes
+// outDir/STALE as a local alarm, and returns an error naming it.
+func failClosedIfStale(outDir string, st policyState, now time.Time) error {
+	if st.KRLExpires == 0 {
+		return nil
+	}
+	grace := policyStaleGrace
+	if v := os.Getenv("P3SIG_STALE_GRACE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			grace = d
+		}
+	}
+	deadline := time.Unix(st.KRLExpires, 0).Add(grace)
+	if now.Before(deadline) {
+		return nil
+	}
+	msg := fmt.Sprintf("ALARM: no fresh signed policy since v%d expired %s (grace %s): SSH certificate logins are now DISABLED (fail closed) until a fresh policy is applied",
+		st.Version, time.Unix(st.KRLExpires, 0).UTC().Format(time.RFC3339), grace)
+	fmt.Fprintln(os.Stderr, msg)
+	_ = os.WriteFile(filepath.Join(outDir, "STALE"), []byte(msg+"\n"), 0o644)
+	if err := writeFileAtomic(filepath.Join(outDir, "trusted_user_ca_keys"), []byte("\n"), 0o644); err != nil {
+		return err
+	}
+	if err := writePrincipalsSet(filepath.Join(outDir, "principals"), nil); err != nil {
+		return err
+	}
+	return errors.New(msg)
+}
+
+// writePrincipalsSet replaces the whole principals directory with exactly byUser
+// (task #2982 item 3): a user whose last grant was removed loses their file, instead
+// of keeping the old one forever. The new set is built beside it and swapped in with
+// two renames; in the moment between them sshd finds no file and refuses (fails closed).
+func writePrincipalsSet(dir string, byUser map[string]map[string]bool) error {
+	parent := filepath.Dir(dir)
+	tmp, err := os.MkdirTemp(parent, ".principals.new-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
 	for user, set := range byUser {
 		if !safeUser(user) {
 			continue // never let a server value escape the principals dir
@@ -404,15 +477,27 @@ func writeSSHFiles(outDir, caKeys string, grants []PolicyGrant, krlSpec string) 
 			names = append(names, p)
 		}
 		sort.Strings(names)
-		path := filepath.Join(outDir, "principals", user)
-		if err := writeFileAtomic(path, []byte(strings.Join(names, "\n")+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(tmp, user), []byte(strings.Join(names, "\n")+"\n"), 0o644); err != nil {
 			return err
 		}
 	}
-	if err := writeFileAtomic(filepath.Join(outDir, "trusted_user_ca_keys"), []byte(caKeys+"\n"), 0o644); err != nil {
+	old := ""
+	if _, err := os.Lstat(dir); err == nil {
+		old = filepath.Join(parent, fmt.Sprintf(".principals.old-%d", time.Now().UnixNano()))
+		if err := os.Rename(dir, old); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		if old != "" {
+			os.Rename(old, dir)
+		}
 		return err
 	}
-	return os.Rename(krlPath+".tmp", krlPath)
+	if old != "" {
+		return os.RemoveAll(old)
+	}
+	return nil
 }
 
 func cmdAgentRun(f map[string]string) error {
@@ -566,6 +651,9 @@ func fetchSecrets(apiBase, machine string, key ed25519.PrivateKey, bundle, rootF
 		}
 		if isUnsigned {
 			unsigned++
+		}
+		if err := checkSecretName(name.Label); err != nil {
+			return nil, fmt.Errorf("secret %s REJECTED: %w", s.SecretID, err)
 		}
 		out = append(out, [2]string{name.Label, val})
 	}

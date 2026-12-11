@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -551,4 +552,33 @@ func orgSecretReseal(call policyCall, orgPriv ed25519.PrivateKey, dev ssh.Signer
 	}
 	r.Machines, r.Skipped = len(signedOn), len(skipped)
 	return r, nil
+}
+
+// ─── secret names (task #2982 item 2) ───────────────────────────────────────
+
+var secretNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// Names that change how a shell, the dynamic loader or the child of `p3sig exec`
+// behaves. A secret may never set them, whoever signed it.
+var secretNameDeny = map[string]bool{
+	"PATH": true, "IFS": true, "ENV": true, "BASH_ENV": true, "SHELLOPTS": true, "BASHOPTS": true,
+	"PS4": true, "PROMPT_COMMAND": true, "CDPATH": true, "GLOBIGNORE": true, "HOME": true, "SHELL": true,
+	"PYTHONPATH": true, "PYTHONSTARTUP": true, "PYTHONHOME": true, "PERL5LIB": true, "PERL5OPT": true,
+	"RUBYLIB": true, "RUBYOPT": true, "NODE_OPTIONS": true, "NODE_PATH": true, "JAVA_TOOL_OPTIONS": true,
+	"GIT_SSH": true, "GIT_SSH_COMMAND": true, "GIT_EXEC_PATH": true, "GCONV_PATH": true, "HOSTALIASES": true,
+	"LOCALDOMAIN": true, "RES_OPTIONS": true, "TMPDIR": true, "EDITOR": true, "VISUAL": true, "PAGER": true,
+}
+
+// checkSecretName refuses anything that is not a plain environment variable name,
+// and names on the deny list (LD_*, DYLD_*, BASH_FUNC_*, P3SIG_* too).
+func checkSecretName(name string) error {
+	if !secretNameRe.MatchString(name) {
+		return fmt.Errorf("name %q is not a valid variable name (^[A-Za-z_][A-Za-z0-9_]*$)", name)
+	}
+	u := strings.ToUpper(name)
+	if secretNameDeny[u] || strings.HasPrefix(u, "LD_") || strings.HasPrefix(u, "DYLD_") ||
+		strings.HasPrefix(u, "BASH_FUNC_") || strings.HasPrefix(u, "P3SIG_") {
+		return fmt.Errorf("name %q would change how the shell, loader or command runs; refused", name)
+	}
+	return nil
 }

@@ -77,8 +77,8 @@ func TestKSSplitPub(t *testing.T) {
 		t.Fatal("bad length accepted")
 	}
 	// The key server id is the P-256 point's, so going PQ does not change it.
-	b1, _ := sealKSBundle([]byte(`{}`), [][]byte{hyb})
-	b2, _ := sealKSBundle([]byte(`{}`), [][]byte{chip.PublicKey().Bytes()})
+	b1, _ := sealKSBundle([]byte(`{}`), [][]byte{hyb}, "")
+	b2, _ := sealKSBundle([]byte(`{}`), [][]byte{chip.PublicKey().Bytes()}, "")
 	for id := range b1.Wraps {
 		if _, ok := b2.Wraps[id]; !ok {
 			t.Fatal("server id changed with the hybrid key")
@@ -94,7 +94,7 @@ func TestKeyserverHybridRoundTrip(t *testing.T) {
 	dk, _ := mlkem.GenerateKey768()
 	hyb := ksHybridPub(dk, f.chip.PublicKey().Bytes())
 	var err error
-	f.bundle, err = sealKSBundle(f.values, [][]byte{hyb})
+	f.bundle, err = sealKSBundle(f.values, [][]byte{hyb}, "pilot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestKeyserverHybridRoundTrip(t *testing.T) {
 	}
 
 	// Classical bundles still open on a PQ key server.
-	f.bundle, _ = sealKSBundle(f.values, [][]byte{f.chip.PublicKey().Bytes()})
+	f.bundle, _ = sealKSBundle(f.values, [][]byte{f.chip.PublicKey().Bytes()}, "pilot")
 	req, _ = f.request(t, f.now.Unix()+3)
 	if w := f.post(t, req, "203.0.113.7"); w.Code != http.StatusOK {
 		t.Fatalf("classical on PQ server: %d %s", w.Code, w.Body)

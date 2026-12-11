@@ -141,8 +141,8 @@ func verifyAccountPolicy(sp *SignedPolicy, rootFP, machine string, st policyStat
 	if !accounts[ap.Account] {
 		return nil, fmt.Errorf("device %s is not delegated for account %q", signerFP, ap.Account)
 	}
-	if ap.Version < st.Version {
-		return nil, fmt.Errorf("account policy v%d is older than v%d already applied (replay)", ap.Version, st.Version)
+	if err := checkPolicyVersion(ap.Version, sp.AccountPolicy.Payload, st); err != nil {
+		return nil, fmt.Errorf("account %w", err)
 	}
 	mine, ok := ap.Machines[machine]
 	if !ok {
