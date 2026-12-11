@@ -996,6 +996,10 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
   p3sig keyserver serve [--config FILE] [--listen ADDR]
                              Unlock bundle keys for allowlisted apps
                              (default ~/.p3sig/keyserver.json, 127.0.0.1:8787).
+  p3sig keyserver policy sign --keyserver ID [--with agent|KEYFILE] [--out FILE] [--yes]
+                             Where your dongle is: review the allowlist the Apps page drafted
+                             for that key server, sign it, store it on p3sig.com and write the
+                             envelope to carry to the key server (policy apply).
   p3sig keyserver policy apply --file BUNDLE.json [--root FP] [--config FILE]
                              Install the allowlist signed by your policy root (from the
                              Apps page). --root pins the root the first time; after that a

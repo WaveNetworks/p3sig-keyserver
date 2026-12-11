@@ -23,15 +23,20 @@ package main
 //	keyserver-policy-state.json  the pin, root handover position, versions (policyState)
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -230,9 +235,12 @@ func ksResolveApps(cfg *ksConfig, configPath, server string, now time.Time) erro
 
 func cmdKeyserverPolicy(args []string) error {
 	if len(args) < 1 {
-		return errors.New("keyserver policy needs a subcommand: apply | show")
+		return errors.New("keyserver policy needs a subcommand: sign | apply | show")
 	}
 	f := parseFlags(args[1:])
+	if args[0] == "sign" { // runs where the owner's dongle is, not on the key server
+		return cmdKeyserverPolicySign(f, os.Stdin, os.Stdout)
+	}
 	path, err := ksConfigPath(f)
 	if err != nil {
 		return err
@@ -244,6 +252,145 @@ func cmdKeyserverPolicy(args []string) error {
 		return cmdKeyserverPolicyShow(f, path, os.Stdout)
 	}
 	return fmt.Errorf("unknown keyserver policy subcommand %q", args[0])
+}
+
+// ─── p3sig keyserver policy sign (task #2983 step 2) ─────────────────────────
+//
+// The Apps page is the only writer of the allowlist: the server drafts it from
+// the page rows (keyserverAllowlistDraft), the owner reviews it here, the
+// delegated dongle signs exactly what was shown (plus the vault's hybrid
+// co-signature under a post-quantum root), keyserverAllowlistPut stores it, and
+// the getSignedPolicy-shaped envelope that `policy apply` takes is written out.
+
+type ksDraft struct {
+	Payload        string   `json:"payload"`
+	Skipped        []string `json:"skipped"`
+	Stale          bool     `json:"stale"`
+	CurrentVersion int64    `json:"current_version"`
+}
+
+// decodeKSDraft decodes the server's draft strictly, so the server cannot slip in
+// a field the reviewer did not see.
+func decodeKSDraft(d ksDraft) (KeyserverAllowlist, error) {
+	var a KeyserverAllowlist
+	raw, err := base64.StdEncoding.DecodeString(d.Payload)
+	if err != nil {
+		return a, fmt.Errorf("draft payload: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return a, fmt.Errorf("draft allowlist: %w", err)
+	}
+	if a.Account == "" || a.Server == "" || a.Version < 1 {
+		return a, errors.New("draft allowlist: account, server and version are required")
+	}
+	if a.Version <= d.CurrentVersion {
+		return a, fmt.Errorf("draft allowlist v%d is not newer than the stored v%d", a.Version, d.CurrentVersion)
+	}
+	return a, validateKSApps("draft allowlist", a.Apps)
+}
+
+func describeKSAllowlist(keyserverID string, a KeyserverAllowlist, skipped []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Key server %s (id %s), account %s, allowlist v%d\n", keyserverID, a.Server, a.Account, a.Version)
+	if a.Expires > 0 {
+		fmt.Fprintf(&b, "  expires %s\n", time.Unix(a.Expires, 0).UTC().Format(time.RFC3339))
+	}
+	ids := make([]string, 0, len(a.Apps))
+	for id := range a.Apps {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) == 0 {
+		b.WriteString("  NO apps: this key server will unlock nothing.\n")
+	}
+	for _, id := range ids {
+		ips := "ANY address"
+		if len(a.Apps[id].IPs) > 0 {
+			ips = strings.Join(a.Apps[id].IPs, ", ")
+		}
+		fmt.Fprintf(&b, "  app %s may unlock from %s\n", id, ips)
+	}
+	for _, s := range skipped {
+		fmt.Fprintf(&b, "  not included (no app key yet): %s\n", s)
+	}
+	return b.String()
+}
+
+// ksAllowlistSign: draft → review → sign → store → envelope. Returns the signed
+// version (0 when declined) and the envelope JSON.
+func ksAllowlistSign(call policyCall, dev ssh.Signer, vault *HybridSigner, keyserverID string, review func(string) bool) (int64, []byte, error) {
+	ks := url.Values{"keyserver_id": {keyserverID}}
+	var d ksDraft
+	if err := call("keyserverAllowlistDraft", ks, &d); err != nil {
+		return 0, nil, err
+	}
+	a, err := decodeKSDraft(d)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !review(describeKSAllowlist(keyserverID, a, d.Skipped)) {
+		return 0, nil, nil
+	}
+	b, err := signKSAllowlist(dev, a)
+	if err != nil {
+		return 0, nil, err
+	}
+	pin, err := rootPQPinOf(call)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := pqCosign(pin, vault, &b, ctxKSAllowlist); err != nil {
+		return 0, nil, err
+	}
+	put := url.Values{"keyserver_id": {keyserverID}, "payload": {b.Payload}, "sig": {b.Sig}, "signer": {authorizedKey(dev.PublicKey())}}
+	if b.HybridSig != "" {
+		put.Set("hybrid_sig", b.HybridSig)
+	}
+	if err := call("keyserverAllowlistPut", put, nil); err != nil {
+		return 0, nil, err
+	}
+	var env json.RawMessage
+	if err := call("getKeyserverAllowlist", ks, &env); err != nil {
+		return a.Version, nil, fmt.Errorf("stored v%d, but fetching the envelope failed: %w", a.Version, err)
+	}
+	return a.Version, env, nil
+}
+
+func cmdKeyserverPolicySign(f map[string]string, stdin io.Reader, out io.Writer) error {
+	id := f["keyserver"]
+	if id == "" || id == "true" {
+		return errors.New("usage: p3sig keyserver policy sign --keyserver ID [--with agent[:SHA256:…]|KEYFILE] [--root-key VAULT] [--out FILE] [--yes]")
+	}
+	call, keyPath, err := policyCaller(f, true)
+	if err != nil {
+		return err
+	}
+	dev, err := loadSigner(firstNonEmpty(f["with"], "agent"))
+	if err != nil {
+		return fmt.Errorf("--with (key file or agent[:SHA256:…]): %w", err)
+	}
+	vault := firstVaultHybrid(f["root-key"], keyPath)
+	in := bufio.NewReader(stdin)
+	v, env, err := ksAllowlistSign(call, dev, vault, id, func(desc string) bool {
+		fmt.Fprint(out, desc)
+		return f["yes"] == "true" || confirm(in, "Sign this allowlist?")
+	})
+	if err != nil {
+		return err
+	}
+	if v == 0 {
+		fmt.Fprintln(out, "not signed.")
+		return nil
+	}
+	dst := firstNonEmpty(f["out"], "keyserver-policy-v"+strconv.FormatInt(v, 10)+".json")
+	if err := writeFileAtomic(dst, append(env, '\n'), ksPolicyFileMode); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "signed key-server allowlist v%d by %s, stored on p3sig.com, envelope in %s\n", v, ssh.FingerprintSHA256(dev.PublicKey()), dst)
+	fmt.Fprintf(out, "On the key server:  p3sig keyserver policy apply --file %s [--root <your policy root fp>]  then reload it\n", filepath.Base(dst))
+	return nil
 }
 
 // ksLocalServerID: this key server's id from its chip key (or --server for an

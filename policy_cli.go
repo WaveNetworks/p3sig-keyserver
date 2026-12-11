@@ -82,28 +82,9 @@ func cmdPolicy(sub string, f map[string]string) error {
 	if sub == "refresh" { // the key server's timer: authenticates with the freshness key, no vault (task #2631)
 		return cmdPolicyRefresh(f)
 	}
-	apiBase, keyPath, err := resolveIdentity(f)
-	if err == nil {
-		if _, serr := os.Stat(keyPath); serr != nil {
-			err = fmt.Errorf("vault key %s is not readable (vault USB unplugged?): %w", keyPath, serr)
-		}
-	}
-	call := func(action string, extra url.Values, v any) error {
-		return userRequest(apiBase, action, keyPath, extra, v)
-	}
+	call, keyPath, err := policyCaller(f, sub == "sign" || sub == "status")
 	if err != nil {
-		if sub != "sign" && sub != "status" {
-			return err
-		}
-		dev, derr := loadSigner(firstNonEmpty(f["with"], "agent"))
-		if derr != nil {
-			return fmt.Errorf("%v\nand no signing device to authenticate with (--with agent[:SHA256:…]|KEYFILE): %w", err, derr)
-		}
-		fmt.Fprintf(os.Stderr, "no vault key — authenticating as delegated device %s (a dongle asks for a touch per request)\n",
-			ssh.FingerprintSHA256(dev.PublicKey()))
-		call = func(action string, extra url.Values, v any) error {
-			return deviceRequest(apiBase, action, dev, f["account"], extra, v)
-		}
+		return err
 	}
 	switch sub {
 	case "status":
@@ -221,6 +202,34 @@ func cmdPolicy(sub string, f map[string]string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown policy subcommand %q (root | delegate | revoke | sign | status)", sub)
+}
+
+// policyCaller authenticates policy requests with the vault key, or — when the
+// vault is not readable and deviceOK — with a delegated signing device (--with).
+func policyCaller(f map[string]string, deviceOK bool) (policyCall, string, error) {
+	apiBase, keyPath, err := resolveIdentity(f)
+	if err == nil {
+		if _, serr := os.Stat(keyPath); serr != nil {
+			err = fmt.Errorf("vault key %s is not readable (vault USB unplugged?): %w", keyPath, serr)
+		}
+	}
+	if err == nil {
+		return func(action string, extra url.Values, v any) error {
+			return userRequest(apiBase, action, keyPath, extra, v)
+		}, keyPath, nil
+	}
+	if !deviceOK {
+		return nil, keyPath, err
+	}
+	dev, derr := loadSigner(firstNonEmpty(f["with"], "agent"))
+	if derr != nil {
+		return nil, keyPath, fmt.Errorf("%v\nand no signing device to authenticate with (--with agent[:SHA256:…]|KEYFILE): %w", err, derr)
+	}
+	fmt.Fprintf(os.Stderr, "no vault key — authenticating as delegated device %s (a dongle asks for a touch per request)\n",
+		ssh.FingerprintSHA256(dev.PublicKey()))
+	return func(action string, extra url.Values, v any) error {
+		return deviceRequest(apiBase, action, dev, f["account"], extra, v)
+	}, keyPath, nil
 }
 
 // ─── the operations (testable: call + signers in, results out) ───────────────
