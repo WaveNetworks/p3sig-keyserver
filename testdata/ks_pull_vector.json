@@ -1,0 +1,11 @@
+{
+    "priv": "iYl4LKKfEpufBeoddpkdjSjTTSnCG0RgkfZlrf8u+zA=",
+    "point": "BGZ1qvruyLB7/f/DXDwogvdzbjg4Wq98E52WAP34dJNHhwWHtrd3dDWC4RGItY3QIGt+PyB5NO25WdLKiRcMmOg=",
+    "server_ref": "SVpZ-x8avNARzQZR",
+    "plain": "{\"signed\":true,\"vector\":\"php-sealed\"}",
+    "sealed": {
+        "eph": "BGGa0A08LSvsue0xls+oKeG9qgNAPJ+zJPQLuinWC8+7IhwO/3V/gFEAAZ/F3Tyej5rdN2Zp2FBIxY7uEWNHUVc=",
+        "nonce": "GWTqIJ6465787qQ2",
+        "ct": "X9Oz5vW5zAbXTgReZMkEC6X5Q+dR1Q2I2Q06jTvswMxS+BGnpAsufYgBETWzui7/ZVGhGqw="
+    }
+}

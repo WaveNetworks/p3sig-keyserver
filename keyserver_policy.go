@@ -25,6 +25,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -39,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -235,7 +238,7 @@ func ksResolveApps(cfg *ksConfig, configPath, server string, now time.Time) erro
 
 func cmdKeyserverPolicy(args []string) error {
 	if len(args) < 1 {
-		return errors.New("keyserver policy needs a subcommand: sign | apply | show")
+		return errors.New("keyserver policy needs a subcommand: sign | apply | pull | show")
 	}
 	f := parseFlags(args[1:])
 	if args[0] == "sign" { // runs where the owner's dongle is, not on the key server
@@ -248,6 +251,8 @@ func cmdKeyserverPolicy(args []string) error {
 	switch args[0] {
 	case "apply":
 		return cmdKeyserverPolicyApply(f, path, os.Stdout)
+	case "pull":
+		return cmdKeyserverPolicyPull(f, path, os.Stdout)
 	case "show":
 		return cmdKeyserverPolicyShow(f, path, os.Stdout)
 	}
@@ -458,17 +463,157 @@ func cmdKeyserverPolicyApply(f map[string]string, configPath string, out io.Writ
 	if err != nil {
 		return fmt.Errorf("REFUSED, nothing changed: %w", err)
 	}
-	if err := writeFileAtomic(bundlePath, b, ksPolicyFileMode); err != nil {
-		return err
-	}
-	sb, _ := json.MarshalIndent(next, "", "  ")
-	if err := writeFileAtomic(statePath, append(sb, '\n'), ksPolicyFileMode); err != nil {
+	if err := ksInstall(bundlePath, statePath, b, next); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "applied signed allowlist v%d for %s (root %s): %d app(s)\n", a.Version, a.Account, next.RootFP, len(a.Apps))
 	if len(cfg.Apps) > 0 {
 		fmt.Fprintf(out, "note: %d hand-added app(s) in %s are now ignored; remove the \"apps\" block\n", len(cfg.Apps), configPath)
 	}
+	fmt.Fprintln(out, "reload the key server to use it: systemctl reload p3sig-keyserver (SIGHUP)")
+	return nil
+}
+
+func ksInstall(bundlePath, statePath string, bundle []byte, next policyState) error {
+	if err := writeFileAtomic(bundlePath, bundle, ksPolicyFileMode); err != nil {
+		return err
+	}
+	sb, _ := json.MarshalIndent(next, "", "  ")
+	return writeFileAtomic(statePath, append(sb, '\n'), ksPolicyFileMode)
+}
+
+// ─── p3sig keyserver policy pull (task #2983 step 2: the key server fetches it) ─
+//
+// keyserverPullAllowlist needs no key: p3sig.com seals the envelope of every
+// active key-server row with this server id to that row's chip point
+// (p3sig_ks_pull_seal: ephemeral P-256 ECDH → HKDF-SHA256 → ChaCha20-Poly1305,
+// ad = server id), so only the chip holder can read it, and the key server then
+// verifies it under its pinned root exactly like `policy apply`. The route is
+// not trusted: a bundle that does not verify is refused and nothing changes.
+
+const ksPullInfo = "p3sig-keyserver-allowlist-pull-v1"
+
+type ksSealedPull struct {
+	Eph   string `json:"eph"`
+	Nonce string `json:"nonce"`
+	Ct    string `json:"ct"`
+}
+
+func ksPullOpen(s ksSealedPull, point []byte, serverRef string, agree func([]byte) ([]byte, error)) ([]byte, error) {
+	eph, err1 := base64.StdEncoding.DecodeString(s.Eph)
+	nonce, err2 := base64.StdEncoding.DecodeString(s.Nonce)
+	ct, err3 := base64.StdEncoding.DecodeString(s.Ct)
+	if err1 != nil || err2 != nil || err3 != nil || len(eph) != 65 || len(nonce) != chacha20poly1305.NonceSize {
+		return nil, errors.New("sealed allowlist: malformed")
+	}
+	shared, err := agree(eph)
+	if err != nil {
+		return nil, fmt.Errorf("chip ECDH: %w", err)
+	}
+	defer zero(shared)
+	key, err := hkdf.Key(sha256.New, shared, append(append([]byte{}, eph...), point...), ksPullInfo, chacha20poly1305.KeySize)
+	if err != nil {
+		return nil, err
+	}
+	defer zero(key)
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := aead.Open(nil, nonce, ct, []byte(serverRef))
+	if err != nil {
+		return nil, errors.New("sealed allowlist: not sealed to this key server's chip")
+	}
+	return plain, nil
+}
+
+// ksPullPick opens every sealed envelope, verifies each under the pin and returns
+// the newest that verifies (bundle bytes, allowlist, state to persist).
+func ksPullPick(sealed []ksSealedPull, point []byte, server, pin string, st policyState, agree func([]byte) ([]byte, error), now time.Time) ([]byte, *KeyserverAllowlist, policyState, error) {
+	var bestB []byte
+	var best *KeyserverAllowlist
+	var bestSt policyState
+	var errs []string
+	for _, s := range sealed {
+		b, err := ksPullOpen(s, point, server, agree)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		var sp SignedPolicy
+		if err := json.Unmarshal(b, &sp); err != nil {
+			errs = append(errs, "bundle: "+err.Error())
+			continue
+		}
+		a, next, err := verifyKSAllowlist(&sp, pin, server, st, now)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if best == nil || a.Version > best.Version {
+			bestB, best, bestSt = b, a, next
+		}
+	}
+	if best == nil {
+		if len(errs) == 0 {
+			return nil, nil, st, errors.New("p3sig.com has no signed allowlist for this key server yet (sign one: p3sig keyserver policy sign --keyserver ID)")
+		}
+		return nil, nil, st, fmt.Errorf("REFUSED, nothing changed: %s", strings.Join(errs, "; "))
+	}
+	return bestB, best, bestSt, nil
+}
+
+func cmdKeyserverPolicyPull(f map[string]string, configPath string, out io.Writer) error {
+	cfg, err := loadKSConfig(configPath)
+	if err != nil {
+		return err
+	}
+	bundlePath, statePath := ksPolicyPaths(configPath)
+	st, err := loadKSPolicyState(statePath)
+	if err != nil {
+		return err
+	}
+	pin := st.RootFP
+	if r := f["root"]; r != "" && r != "true" {
+		if st.RootFP != "" && r != st.RootFP && r != st.RootOrigin {
+			return fmt.Errorf("root %s is already pinned; a different root is refused (a new root comes through a signed handover)", st.RootFP)
+		}
+		if st.RootFP == "" {
+			pin = r
+		}
+	}
+	if pin == "" {
+		return errors.New("no root pinned yet: p3sig keyserver policy pull --root <your policy root fingerprint, shown on p3sig.com Apps>")
+	}
+	ks, err := openKeystore()
+	if err != nil {
+		return err
+	}
+	point, err := ks.CreateAgreementKey(cfg.Label)
+	if err != nil {
+		return fmt.Errorf("chip key %q: %w (run: p3sig keyserver init)", cfg.Label, err)
+	}
+	server := ksServerID(point)
+	var res struct {
+		Sealed []ksSealedPull `json:"sealed"`
+	}
+	if err := postForm(firstNonEmpty(f["url"], os.Getenv("P3SIG_URL"), defaultAPI),
+		url.Values{"action": {"keyserverPullAllowlist"}, "server_ref": {server}}, &res); err != nil {
+		return err
+	}
+	b, a, next, err := ksPullPick(res.Sealed, point, server, pin, st,
+		func(peer []byte) ([]byte, error) { return ks.Agree(cfg.Label, peer) }, time.Now())
+	if err != nil {
+		return err
+	}
+	if st.RootFP != "" && a.Version == st.Version && next.PolicyHash == st.PolicyHash {
+		fmt.Fprintf(out, "signed allowlist v%d is already applied\n", a.Version)
+		return nil
+	}
+	if err := ksInstall(bundlePath, statePath, b, next); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "pulled signed allowlist v%d for %s (root %s): %d app(s)\n", a.Version, a.Account, next.RootFP, len(a.Apps))
 	fmt.Fprintln(out, "reload the key server to use it: systemctl reload p3sig-keyserver (SIGHUP)")
 	return nil
 }

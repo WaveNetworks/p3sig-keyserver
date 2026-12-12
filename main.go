@@ -1004,6 +1004,9 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
                              Install the allowlist signed by your policy root (from the
                              Apps page). --root pins the root the first time; after that a
                              hand-edited "apps" block in keyserver.json is ignored.
+  p3sig keyserver policy pull [--root FP] [--url API] [--config FILE]
+                             Fetch this key server's signed allowlist, sealed to its chip;
+                             Verified under the pinned root like apply (cron-able).
   p3sig keyserver policy show [--config FILE]
                              Trust root, signed allowlist version, which app may unlock from where.
   p3sig keyserver seal --pub B64 [--pub B64] --in values.json --out cache.enc
