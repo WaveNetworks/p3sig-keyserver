@@ -238,6 +238,8 @@ func main() {
 		fmt.Println("p3sig", version)
 	case "keyserver":
 		err = cmdKeyserver(os.Args[2:])
+	case "upgrade":
+		err = cmdUpgrade(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 	default:
@@ -1014,6 +1016,12 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
                              Trust root, signed allowlist version, which app may unlock from where.
   p3sig keyserver seal --pub B64 [--pub B64] --in values.json --out cache.enc
                              Encrypt an app's values to one or more key servers.
+
+UPGRADE (site owner, vault key)
+  p3sig upgrade pq drop-classical [--apply --reason "<your words>"]
+                             Post-quantum §6: drop the classical copies the server still keeps.
+                             Dry run by default (prints counts); --apply logs your words as
+                             the audit reason. A delegated device or session cannot run it.
 
 RECOVERY
   p3sig backup [--key FILE] [--out FILE] [--split M-of-N]
