@@ -202,3 +202,14 @@ func renameDrive(drive, label string) {
 		_ = exec.Command("cmd", "/c", "label", strings.TrimRight(filepath.VolumeName(drive), `\`), label).Run()
 	}
 }
+
+// defaultRootSpec: the policy root file on the sticks when they hold one (the
+// root split, 12-04), else the vault key (accounts set up before it).
+func defaultRootSpec() string {
+	for _, d := range keySticks() {
+		if _, err := os.Stat(filepath.Join(d, usbDir, rootKeyFile)); err == nil {
+			return "root"
+		}
+	}
+	return "usb"
+}

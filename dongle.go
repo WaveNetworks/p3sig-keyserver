@@ -272,7 +272,7 @@ func cmdDongle(sub string, f map[string]string) error {
 	line := authorizedKey(pub)
 	fmt.Printf("created %s\n", ssh.FingerprintSHA256(pub))
 	return cmdPolicy("delegate", map[string]string{
-		"root-key": firstNonEmpty(f["root-key"], "usb"), "device": line,
+		"root-key": firstNonEmpty(f["root-key"], defaultRootSpec()), "device": line,
 		"label": strings.TrimSpace(info.Product + " " + info.Serial), "expires": f["expires"],
 		"api": f["api"], "key": f["key"], "account": f["account"],
 	})

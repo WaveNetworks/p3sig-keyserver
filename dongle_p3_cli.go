@@ -332,7 +332,7 @@ func cmdDongleP3(sub string, f map[string]string) error {
 		line := authorizedKey(pub)
 		fmt.Printf("paired: vault key %s, BLE %s\nunlock key written to %s (keep it off this disk)\n", ssh.FingerprintSHA256(pub), p.BLE, f["unlock-out"])
 		if err := cmdPolicy("delegate", map[string]string{
-			"root-key": firstNonEmpty(f["root-key"], "usb"), "device": line,
+			"root-key": firstNonEmpty(f["root-key"], defaultRootSpec()), "device": line,
 			"label": "p3sig dongle " + p.BLE, "expires": f["expires"],
 			"api": f["api"], "key": f["key"], "account": f["account"],
 		}); err != nil {
