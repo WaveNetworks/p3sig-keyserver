@@ -236,6 +236,8 @@ func main() {
 		} else {
 			err = cmdDongle(sub, parseFlags(rest))
 		}
+	case "start-over": // erase the vault, keep the login (owner 12-12 "start over from scratch")
+		err = cmdStartOver(parseFlags(os.Args[2:]))
 	case "doctor":
 		err = cmdDoctor(parseFlags(os.Args[2:]))
 	case "setup":
@@ -946,26 +948,37 @@ CHECK EVERYTHING (read-only; changes nothing)
                              PASS/FAIL/WARN per line, then a numbered fix list. Exit 2 = not
                              all pass. Old VeraCrypt sticks: open first or run p3sig usb migrate.
 
-VAULT STICKS + DONGLE (setup in 3 commands; no VeraCrypt, no sudo, no ssh-agent)
+VAULT STICKS + DONGLE (no VeraCrypt, no sudo, no ssh-agent)
+  One passphrase unlocks everything on your sticks. With both sticks plugged in, every
+  command does both in one run. Sticks are named DAILY (stays with you) and SAFE (goes in
+  your safe) by default; p3sig shows the name whenever it needs one.
   p3sig usb init [--from KEYFILE] [--drive PATH] [--register-with KEY]
-                             New vault/root key on a blank FAT stick (DAILY), passphrase-wrapped
-                             (Argon2id + AES-GCM), then cloned + verified onto SAFE. Resumes an
+                             Your vault key on two blank sticks (DAILY + SAFE), one passphrase,
+                             read back and checked, then registered on your account. Resumes an
                              interrupted run; never overwrites a key. --from migrates an old key.
-                             Then registers it (signed by --register-with or your login key; every
-                             secret is copied to it and checked) and publishes the policy root if
-                             the account has none. New account: prints the key to paste at sign-up.
+                             New account: prints the key to paste at sign-up.
+  p3sig root init            Later, its own step: your policy root, on every plugged stick, same
+                             passphrase. Running it again copies it to a stick that lacks it.
+  p3sig usb add [--name SPARE] [--separate]   A third stick: a copy of your key (default), or
+                             its own key registered on your account (--separate).
+  p3sig usb name --name NAME [--drive PATH]   Rename a stick.
   p3sig usb register [--drive PATH] [--register-with KEY]   The account step of init, again.
   p3sig usb migrate [--drive PATH] [--key-file PATH]
-                             An old VeraCrypt stick (p3sig-vault.hc) to this format ON THE SAME
-                             stick: opens the container itself in memory (no VeraCrypt, no mount,
-                             no sudo), checks the key against PUBLIC-KEY.txt, writes + verifies the
-                             wrapped key next to it. Run once per stick (DAILY, then SAFE).
-  p3sig usb migrate --finish  Remove the old containers: both sticks plugged, migrated, and the
-                             doctor's stick/account/secret checks passing.
-  p3sig usb clone [--drive FROM] [--to PATH]   Copy a vault stick to another blank stick.
-  p3sig dongle add [--root-key usb]   PIN (set if none), resident ES256 ssh:p3sig-policy key
+                             Old VeraCrypt sticks (p3sig-vault.hc) to this format, every plugged
+                             stick in one run, in memory (no VeraCrypt, no mount, no sudo).
+  p3sig usb migrate --finish  Remove the old containers once both sticks pass p3sig doctor.
+  p3sig usb clone [--drive FROM] [--to PATH] [--name NAME]   Copy your key to a blank stick.
+  p3sig usb wipe [--drive A,B]   Remove p3sig's files from the plugged sticks (types WIPE to
+                             confirm). Refuses while the key is still on your account.
+
+START OVER
+  p3sig start-over           Erase everything in your p3sig vault (keys, secrets, machines, root,
+                             devices); your login to p3sig.com stays. Signed with your vault key;
+                             shows what would go and asks you to type START OVER.
+
+  p3sig dongle add [--root-key root]   PIN (set if none), resident ES256 ssh:p3sig-policy key
                              (PIN required), delegated with the root from the vault stick.
-  p3sig dongle pair --unlock-out PATH [--ble ADDR] [--usb PATH] [--import VAULTKEY] [--root-key usb]
+  p3sig dongle pair --unlock-out PATH [--ble ADDR] [--usb PATH] [--import VAULTKEY] [--root-key root]
                              Our own firmware: USB pairing, unlock key to PATH (phone/vault stick,
                              not this disk), vault Ed25519 key delegated. Then --with dongle signs
                              over BLE. p3sig dongle status | unpair (button press).
