@@ -4,7 +4,7 @@ package main
 //
 //	p3sig policy sign [--group G] [--expires-hours 72]   ONE device signature for every machine
 //	p3sig policy freshness-delegate --root-key K --freshness-key PUB [--label L] [--expires 365d]
-//	p3sig policy refresh --freshness-key K --account user:N --root SHA256:… [--group G] [--window 36h]
+//	p3sig policy refresh --freshness-key K --account user:N --root SHA256:… [--group G | --group keyserver:<server id>] [--window 36h]
 //
 // `refresh` is the timestamp role, run on a timer on the key server (nokemo2 TPM),
 // never on p3sig.com. It needs no vault key: every request is signed by the
@@ -230,7 +230,12 @@ func freshnessRefresh(post func(url.Values, any) error, key ssh.Signer, account,
 		return 0, err
 	}
 	sp := &cur.SignedPolicy
-	if sp.AccountPolicy == nil || sp.AccountPolicy.Payload == "" {
+	ksServer, isKS := strings.CutPrefix(group, "keyserver:") // a key server's signed allowlist (task #2983)
+	if isKS {
+		if sp.KeyserverAllowlist == nil || sp.KeyserverAllowlist.Payload == "" {
+			return 0, errors.New("server returned no key-server allowlist")
+		}
+	} else if sp.AccountPolicy == nil || sp.AccountPolicy.Payload == "" {
 		return 0, errors.New("server returned no account policy")
 	}
 	root, revoked, err := verifyRootAndRevocations(sp, rootFP, policyState{RevocationsVersion: st.RevocationsVersion})
@@ -252,19 +257,32 @@ func freshnessRefresh(post func(url.Values, any) error, key ssh.Signer, account,
 	if err != nil {
 		return 0, err
 	}
-	var ap AccountPolicy
-	if err := openSignedBlob(signer, ctxAccountPolicy, *sp.AccountPolicy, &ap); err != nil {
-		return 0, fmt.Errorf("account policy: %w", err)
+	var version int64
+	var hash string
+	if isKS {
+		var a KeyserverAllowlist
+		if err := openSignedBlob(signer, ctxKSAllowlist, *sp.KeyserverAllowlist, &a); err != nil {
+			return 0, fmt.Errorf("key-server allowlist: %w", err)
+		}
+		if a.Account != account || !accounts[a.Account] || a.Server != ksServer {
+			return 0, fmt.Errorf("allowlist is for %s/key server %q, not %s/%q", a.Account, a.Server, account, ksServer)
+		}
+		version, hash = a.Version, ksAllowlistHash(*sp.KeyserverAllowlist)
+	} else {
+		var ap AccountPolicy
+		if err := openSignedBlob(signer, ctxAccountPolicy, *sp.AccountPolicy, &ap); err != nil {
+			return 0, fmt.Errorf("account policy: %w", err)
+		}
+		if ap.Account != account || !accounts[ap.Account] || ap.Group != group {
+			return 0, fmt.Errorf("policy is for %s/%q, not %s/%q", ap.Account, ap.Group, account, group)
+		}
+		version = ap.Version
+		if hash, err = accountPolicyHash(*sp.AccountPolicy); err != nil {
+			return 0, err
+		}
 	}
-	if ap.Account != account || !accounts[ap.Account] || ap.Group != group {
-		return 0, fmt.Errorf("policy is for %s/%q, not %s/%q", ap.Account, ap.Group, account, group)
-	}
-	if ap.Version < st.Version {
-		return 0, fmt.Errorf("server offers v%d, older than v%d already vouched for (withholding?) — not vouching", ap.Version, st.Version)
-	}
-	hash, err := accountPolicyHash(*sp.AccountPolicy)
-	if err != nil {
-		return 0, err
+	if version < st.Version {
+		return 0, fmt.Errorf("server offers v%d, older than v%d already vouched for (withholding?) — not vouching", version, st.Version)
 	}
 	if cur.PolicyHash != "" && cur.PolicyHash != hash {
 		return 0, fmt.Errorf("server hash %s ≠ computed %s", cur.PolicyHash, hash)
@@ -274,7 +292,7 @@ func freshnessRefresh(post func(url.Values, any) error, key ssh.Signer, account,
 	} else if window == 0 {
 		window = defaultFreshnessWindow
 	}
-	f := Freshness{Account: account, Group: group, PolicyHash: hash, Version: ap.Version, Issued: now.Unix(), Expires: now.Add(window).Unix()}
+	f := Freshness{Account: account, Group: group, PolicyHash: hash, Version: version, Issued: now.Unix(), Expires: now.Add(window).Unix()}
 	if f.Issued <= st.Issued {
 		f.Issued = st.Issued + 1 // server refuses a statement not newer than the stored one
 	}
@@ -285,7 +303,7 @@ func freshnessRefresh(post func(url.Values, any) error, key ssh.Signer, account,
 	if err := post(url.Values{"action": {"freshnessPut"}, "payload": {b.Payload}, "sig": {b.Sig}, "signer": {authorizedKey(key.PublicKey())}}, nil); err != nil {
 		return 0, err
 	}
-	st.Version, st.Issued = ap.Version, f.Issued
+	st.Version, st.Issued = version, f.Issued
 	if sp.Revocations != nil {
 		var r Revocations
 		if openSignedBlob(root, ctxRevocations, *sp.Revocations, &r) == nil && r.Version > st.RevocationsVersion {
@@ -304,7 +322,7 @@ func cmdPolicyRefresh(f map[string]string) error {
 		}
 	}
 	if f["account"] == "" || f["root"] == "" || f["freshness-key"] == "" {
-		return errors.New("usage: p3sig policy refresh --freshness-key agent[:SHA256:…]|KEYFILE --account user:N --root SHA256:… [--group G] [--window 36h, default: the account window] [--url API]")
+		return errors.New("usage: p3sig policy refresh --freshness-key agent[:SHA256:…]|KEYFILE --account user:N --root SHA256:… [--group G | --group keyserver:<server id>] [--window 36h, default: the account window] [--url API]")
 	}
 	key, err := loadSigner(f["freshness-key"])
 	if err != nil {

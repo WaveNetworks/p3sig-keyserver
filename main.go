@@ -979,7 +979,7 @@ SIGNED POLICY (what agents accept: root in the safe → delegated dongle/chip ke
   p3sig policy sign --machine ID|--all [--krl-hours 72]   Legacy per-machine policies (one signature each).
   p3sig policy freshness-delegate --root-key K --freshness-key PUB [--label L] [--expires 365d]
                              Root lets a low-privilege key keep policy fresh (it can't change content).
-  p3sig policy refresh --freshness-key K --account user:N --root SHA256:… [--group G] [--window 36h]
+  p3sig policy refresh --freshness-key K --account user:N --root SHA256:… [--group G | keyserver:<server id>] [--window 36h]
                              Timer job on the key server: verify the signed policy, vouch it is still current.
                              Review the server's draft (CAs, principals, KRL) and sign it on
                              the device. Default --with agent: the dongle (ssh-add) or the
@@ -1001,7 +1001,7 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
   p3sig keyserver serve [--config FILE] [--listen ADDR]
                              Unlock bundle keys for allowlisted apps
                              (default ~/.p3sig/keyserver.json, 127.0.0.1:8787).
-  p3sig keyserver policy sign --keyserver ID [--with agent|KEYFILE] [--out FILE] [--yes]
+  p3sig keyserver policy sign --keyserver ID [--expires-hours N] [--with agent|KEYFILE] [--out FILE] [--yes]
                              Where your dongle is: review the allowlist the Apps page drafted
                              for that key server, sign it, store it on p3sig.com and write the
                              envelope to carry to the key server (policy apply).

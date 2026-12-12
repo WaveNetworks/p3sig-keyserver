@@ -361,15 +361,22 @@ func describeKSAllowlist(keyserverID string, a KeyserverAllowlist, skipped []str
 
 // ksAllowlistSign: draft → review → sign → store → envelope. Returns the signed
 // version (0 when declined) and the envelope JSON.
-func ksAllowlistSign(call policyCall, dev ssh.Signer, vault *HybridSigner, keyserverID string, review func(string) bool) (int64, []byte, error) {
+func ksAllowlistSign(call policyCall, dev ssh.Signer, vault *HybridSigner, keyserverID string, expiresHours int, review func(string) bool) (int64, []byte, error) {
 	ks := url.Values{"keyserver_id": {keyserverID}}
+	draft := url.Values{"keyserver_id": {keyserverID}}
+	if expiresHours > 0 { // short expiry, kept live by the freshness key (policy refresh --group keyserver:<id>)
+		draft.Set("expires_hours", strconv.Itoa(expiresHours))
+	}
 	var d ksDraft
-	if err := call("keyserverAllowlistDraft", ks, &d); err != nil {
+	if err := call("keyserverAllowlistDraft", draft, &d); err != nil {
 		return 0, nil, err
 	}
 	a, err := decodeKSDraft(d)
 	if err != nil {
 		return 0, nil, err
+	}
+	if expiresHours == 0 && a.Expires != 0 || expiresHours > 0 && (a.Expires == 0 || a.Expires > time.Now().Add(time.Duration(expiresHours)*time.Hour+time.Hour).Unix()) {
+		return 0, nil, fmt.Errorf("draft expiry %d does not match --expires-hours %d — not signing", a.Expires, expiresHours)
 	}
 	if !review(describeKSAllowlist(keyserverID, a, d.Skipped)) {
 		return 0, nil, nil
@@ -402,7 +409,14 @@ func ksAllowlistSign(call policyCall, dev ssh.Signer, vault *HybridSigner, keyse
 func cmdKeyserverPolicySign(f map[string]string, stdin io.Reader, out io.Writer) error {
 	id := f["keyserver"]
 	if id == "" || id == "true" {
-		return errors.New("usage: p3sig keyserver policy sign --keyserver ID [--with agent[:SHA256:…]|KEYFILE] [--root-key VAULT] [--out FILE] [--yes]")
+		return errors.New("usage: p3sig keyserver policy sign --keyserver ID [--expires-hours 1..720] [--with agent[:SHA256:…]|KEYFILE] [--root-key VAULT] [--out FILE] [--yes]")
+	}
+	hours := 0 // 0 = valid until replaced
+	if h := f["expires-hours"]; h != "" {
+		var err error
+		if hours, err = strconv.Atoi(h); err != nil || hours < 1 || hours > 720 {
+			return errors.New("--expires-hours must be 1..720 (keep it live with: p3sig policy refresh --group keyserver:<server id>)")
+		}
 	}
 	call, keyPath, err := policyCaller(f, true)
 	if err != nil {
@@ -414,7 +428,7 @@ func cmdKeyserverPolicySign(f map[string]string, stdin io.Reader, out io.Writer)
 	}
 	vault := firstVaultHybrid(f["root-key"], keyPath)
 	in := bufio.NewReader(stdin)
-	v, env, err := ksAllowlistSign(call, dev, vault, id, func(desc string) bool {
+	v, env, err := ksAllowlistSign(call, dev, vault, id, hours, func(desc string) bool {
 		fmt.Fprint(out, desc)
 		return f["yes"] == "true" || confirm(in, "Sign this allowlist?")
 	})

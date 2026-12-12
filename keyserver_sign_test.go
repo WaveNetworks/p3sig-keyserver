@@ -68,7 +68,7 @@ func TestKSAllowlistSign_ReviewSignStoreApply(t *testing.T) {
 	s := &fakeKSServer{t: t, f: f, draft: ksDraftB64(t, a), current: 1}
 
 	var shown string
-	v, env, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", func(d string) bool { shown = d; return true })
+	v, env, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", 0, func(d string) bool { shown = d; return true })
 	if err != nil || v != 2 {
 		t.Fatalf("sign: v=%d err=%v", v, err)
 	}
@@ -98,7 +98,7 @@ func TestKSAllowlistSign_Refusals(t *testing.T) {
 
 	// Declined: nothing stored.
 	s := &fakeKSServer{t: t, f: f, draft: ksDraftB64(t, good)}
-	if v, _, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", func(string) bool { return false }); err != nil || v != 0 || s.puts != 0 {
+	if v, _, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", 0, func(string) bool { return false }); err != nil || v != 0 || s.puts != 0 {
 		t.Fatalf("declined: v=%d err=%v puts=%d", v, err, s.puts)
 	}
 
@@ -111,13 +111,13 @@ func TestKSAllowlistSign_Refusals(t *testing.T) {
 	}
 	for name, d := range bad {
 		s := &fakeKSServer{t: t, f: f, draft: d, current: 1}
-		if _, _, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", yes); err == nil || s.puts != 0 {
+		if _, _, err := ksAllowlistSign(s.call, f.dongle, nil, "ks1", 0, yes); err == nil || s.puts != 0 {
 			t.Errorf("%s: signed anyway (err=%v puts=%d)", name, err, s.puts)
 		}
 	}
 	// Someone else's key server id: the server's refusal comes back, nothing signed.
 	s = &fakeKSServer{t: t, f: f, draft: ksDraftB64(t, good)}
-	if _, _, err := ksAllowlistSign(s.call, f.dongle, nil, "nope", yes); err == nil || s.puts != 0 {
+	if _, _, err := ksAllowlistSign(s.call, f.dongle, nil, "nope", 0, yes); err == nil || s.puts != 0 {
 		t.Errorf("foreign key server: %v", err)
 	}
 }
