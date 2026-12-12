@@ -128,7 +128,7 @@ func TestFreshnessCannotChangeContent(t *testing.T) {
 	bad, _ := signBlob(f.fresh, ctxFreshness, map[string]any{"account": "7", "policy_hash": "x", "version": 1,
 		"issued": f.now.Unix(), "expires": f.now.Add(time.Hour).Unix(), "trusted_user_ca_keys": []string{"evil"}})
 	sp.Freshness = &bad
-	if _, err := verifyFreshness(sp, f.root.PublicKey(), nil, &f.ap, f.now); err == nil {
+	if _, err := verifyFreshness(sp, f.root.PublicKey(), nil, freshnessTarget{f.ap.Account, f.ap.Group, "x", f.ap.Version}, f.now); err == nil {
 		t.Fatal("freshness with content fields must be refused")
 	}
 	// A freshness delegation is not a policy delegation (separate context).

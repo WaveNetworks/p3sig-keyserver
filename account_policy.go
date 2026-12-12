@@ -158,7 +158,11 @@ func verifyAccountPolicy(sp *SignedPolicy, rootFP, machine string, st policyStat
 
 	var why error
 	if sp.Freshness != nil {
-		exp, ferr := verifyFreshness(sp, root, revoked, &ap, now)
+		want, herr := accountPolicyHash(*sp.AccountPolicy)
+		if herr != nil {
+			return nil, herr
+		}
+		exp, ferr := verifyFreshness(sp, root, revoked, freshnessTarget{ap.Account, ap.Group, want, ap.Version}, now)
 		if ferr == nil {
 			if fpq, _, perr := pinnedRootPQ(sp, rootFP); perr != nil {
 				ferr = perr
@@ -181,8 +185,19 @@ func verifyAccountPolicy(sp *SignedPolicy, rootFP, machine string, st policyStat
 	return p, nil
 }
 
-// verifyFreshness returns the expiry a valid freshness statement grants ap.
-func verifyFreshness(sp *SignedPolicy, root ssh.PublicKey, revoked map[string]bool, ap *AccountPolicy, now time.Time) (int64, error) {
+// freshnessTarget is what a freshness statement must name exactly: the account,
+// the group (an account-policy group, or "keyserver:<server id>" for a key-server
+// allowlist), the hash of the signed bytes and their version.
+type freshnessTarget struct {
+	Account, Group, Hash string
+	Version              int64
+}
+
+// verifyFreshness returns the expiry a valid freshness statement grants t.
+func verifyFreshness(sp *SignedPolicy, root ssh.PublicKey, revoked map[string]bool, t freshnessTarget, now time.Time) (int64, error) {
+	if sp.Freshness == nil {
+		return 0, errors.New("no freshness statement")
+	}
 	key, err := parseKey(sp.FreshnessSigner)
 	if err != nil {
 		return 0, fmt.Errorf("freshness key: %w", err)
@@ -198,7 +213,7 @@ func verifyFreshness(sp *SignedPolicy, root ssh.PublicKey, revoked map[string]bo
 			return 0, fmt.Errorf("freshness delegation %d: %w", i, err)
 		}
 		k, err := parseKey(d.Key)
-		if err != nil || ssh.FingerprintSHA256(k) != fp || d.Account != ap.Account {
+		if err != nil || ssh.FingerprintSHA256(k) != fp || d.Account != t.Account {
 			continue
 		}
 		if d.Expires != 0 && now.Unix() >= d.Expires {
@@ -207,17 +222,13 @@ func verifyFreshness(sp *SignedPolicy, root ssh.PublicKey, revoked map[string]bo
 		delegated = true
 	}
 	if !delegated {
-		return 0, fmt.Errorf("freshness key %s has no live delegation from the root for account %q", fp, ap.Account)
+		return 0, fmt.Errorf("freshness key %s has no live delegation from the root for account %q", fp, t.Account)
 	}
 	var f Freshness
 	if err := openSignedBlob(key, ctxFreshness, *sp.Freshness, &f); err != nil {
 		return 0, fmt.Errorf("freshness statement: %w", err)
 	}
-	want, err := accountPolicyHash(*sp.AccountPolicy)
-	if err != nil {
-		return 0, err
-	}
-	if f.PolicyHash != want || f.Account != ap.Account || f.Group != ap.Group || f.Version != ap.Version {
+	if f.PolicyHash != t.Hash || f.Account != t.Account || f.Group != t.Group || f.Version != t.Version {
 		return 0, errors.New("freshness statement is for a different policy")
 	}
 	if f.Issued > now.Add(maxFreshnessClockSkew).Unix() {

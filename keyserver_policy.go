@@ -28,6 +28,7 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,7 +152,30 @@ func verifyKSAllowlist(sp *SignedPolicy, pin, server string, st policyState, now
 		return nil, st, fmt.Errorf("allowlist %w", err)
 	}
 	if a.Expires != 0 && now.Unix() >= a.Expires {
-		return nil, st, fmt.Errorf("allowlist v%d expired %s", a.Version, time.Unix(a.Expires, 0).UTC().Format(time.RFC3339))
+		// Freshness (#2631 timestamp role): the root-delegated freshness key may
+		// vouch that THIS signed allowlist (hash + version) is still current, so
+		// a short expiry costs no dongle touch. A withheld newer allowlist (an app
+		// removed) stops being vouched for and the old one lapses.
+		why := errors.New("no freshness statement")
+		if sp.Freshness != nil {
+			t := freshnessTarget{a.Account, ksFreshnessGroup(a.Server), ksAllowlistHash(*sp.KeyserverAllowlist), a.Version}
+			exp, ferr := verifyFreshness(sp, root, revoked, t, now)
+			if ferr == nil {
+				if fpq, _, perr := pinnedRootPQ(sp, pin); perr != nil {
+					ferr = perr
+				} else {
+					ferr = checkChainPQ(fpq, ctxFreshnessDelegation, sp.FreshnessChain, "freshness delegation")
+				}
+			}
+			if ferr == nil && exp > now.Unix() {
+				why = nil
+			} else if ferr != nil {
+				why = ferr
+			}
+		}
+		if why != nil {
+			return nil, st, fmt.Errorf("allowlist v%d expired %s (freshness refused: %v)", a.Version, time.Unix(a.Expires, 0).UTC().Format(time.RFC3339), why)
+		}
 	}
 	if a.Apps == nil {
 		a.Apps = map[string]ksApp{}
@@ -174,6 +198,18 @@ func verifyKSAllowlist(sp *SignedPolicy, pin, server string, st policyState, now
 		}
 	}
 	return &a, next, nil
+}
+
+// ksFreshnessGroup is the freshness "group" naming one key server's allowlist,
+// so a statement for a machine policy group can never keep an allowlist alive.
+func ksFreshnessGroup(server string) string { return "keyserver:" + server }
+
+// ksAllowlistHash binds a freshness statement to the exact signed allowlist bytes
+// (same rule as accountPolicyHash: sha256(context || payload)).
+func ksAllowlistHash(b signedBlob) string {
+	payload, _ := base64.StdEncoding.DecodeString(b.Payload)
+	h := sha256.Sum256(append([]byte(ctxKSAllowlist), payload...))
+	return "sha256:" + hex.EncodeToString(h[:])
 }
 
 func ksPolicyPaths(configPath string) (bundle, state string) {
@@ -624,7 +660,10 @@ func cmdKeyserverPolicyPull(f map[string]string, configPath string, out io.Write
 		fmt.Fprintf(out, "fetched signed allowlist v%d for %s (verified under %s) to %s\n", a.Version, a.Account, next.RootFP, dst)
 		return nil
 	}
-	if st.RootFP != "" && a.Version == st.Version && next.PolicyHash == st.PolicyHash {
+	// Same allowlist but a newer freshness statement (or chain) still installs:
+	// only byte-identical bundles are "already applied".
+	if cur, rerr := os.ReadFile(bundlePath); rerr == nil && st.RootFP != "" && a.Version == st.Version &&
+		next.PolicyHash == st.PolicyHash && bytes.Equal(cur, b) {
 		fmt.Fprintf(out, "signed allowlist v%d is already applied\n", a.Version)
 		return nil
 	}
