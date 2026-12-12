@@ -857,6 +857,9 @@ GETTING STARTED
   p3sig enroll-token create --name N [--org] [--max-uses N] [--hours H] [--labels a,b]
                              Make a reusable enrollment token (needs p3sig login).
   p3sig machine waiting      List machines enrolled by token, waiting for approval.
+  p3sig machine key-proof --machine ID
+                             Run ON the machine: proof that it holds its key, pasted
+                             with the key on the Machines page (valid one hour).
   p3sig machine approve --bundle B (--all-waiting | --machines ID,ID) [--with DEVICE]
                              One-touch batch grant: seal the bundle to every waiting
                              machine's key and approve them (1000 per server call).

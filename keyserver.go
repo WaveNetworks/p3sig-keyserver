@@ -174,8 +174,15 @@ func cmdKeyserverInit(f map[string]string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "ML-KEM-768 key sealed by the chip: %s\nhybrid public key (give this to `keyserver seal --pub`):\n", path)
-	fmt.Println(base64.StdEncoding.EncodeToString(ksHybridPub(dk, point)))
+	// Proof of possession (task #2986): the chip signs ek‖point, so the web app can
+	// refuse an ML-KEM half this server does not hold. Re-run init on an existing
+	// server to print the signed form; nothing is regenerated.
+	line, err := ksSignedPub(ksHybridPub(dk, point), func(d []byte) ([]byte, error) { return ks.Sign(label, d) })
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ML-KEM-768 key sealed by the chip: %s\nkey server public key, signed by the chip (save as /etc/p3sig/keyserver.pub; paste it on the Apps page; `keyserver seal --pub` takes it too):\n", path)
+	fmt.Println(line)
 	return nil
 }
 
@@ -659,7 +666,14 @@ func cmdKeyserverSeal(args []string) error {
 		}
 		switch args[i] {
 		case "--pub":
-			p, err := base64.StdEncoding.DecodeString(args[i+1])
+			pubArg := args[i+1]
+			if strings.Contains(pubArg, ".") { // signed keyserver.pub (task #2986): check, then use the key
+				if err := ksVerifySignedPub(pubArg); err != nil {
+					return fmt.Errorf("--pub: %w", err)
+				}
+				pubArg = strings.SplitN(pubArg, ".", 2)[0]
+			}
+			p, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubArg))
 			if err != nil {
 				return fmt.Errorf("--pub: %w", err)
 			}

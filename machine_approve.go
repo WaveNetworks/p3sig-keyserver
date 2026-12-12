@@ -62,7 +62,10 @@ type approveResult struct {
 }
 
 func cmdMachine(sub string, f map[string]string) error {
-	usage := "usage: p3sig machine waiting | approve --bundle BUNDLE_ID (--all-waiting | --machines ID,ID) [--with DEVICE]"
+	usage := "usage: p3sig machine waiting | approve --bundle BUNDLE_ID (--all-waiting | --machines ID,ID) [--with DEVICE] | key-proof --machine ID"
+	if sub == "key-proof" {
+		return cmdMachineKeyProof(f)
+	}
 	if sub != "waiting" && sub != "approve" {
 		return fmt.Errorf("%s", usage)
 	}
