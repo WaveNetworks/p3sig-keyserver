@@ -480,7 +480,7 @@ func resolveIdentity(f map[string]string) (apiBase, keyPath string, err error) {
 	return apiBase, keyPath, nil
 }
 
-// userRequest signs "<pubkey>|<ts>" with the vault key and POSTs the action —
+// userRequest signs the v2 request message (request_sig_v2.go) with the vault key and POSTs the action —
 // the account is resolved server-side from the key. Mirror of pullInto.
 func userRequest(apiBase, action, keyPath string, extra url.Values, v any) error {
 	key, err := loadKey(keyPath)
@@ -501,7 +501,11 @@ func userRequestKey(apiBase, action string, key ed25519.PrivateKey, extra url.Va
 	form.Set("action", action)
 	form.Set("pubkey", pub)
 	form.Set("ts", ts)
-	if err := setRequestSigs(form, key, []byte(pub+"|"+ts)); err != nil {
+	m, err := requestV2Message(apiBase, form, pub)
+	if err != nil {
+		return err
+	}
+	if err := setRequestSigs(form, key, m); err != nil {
 		return err
 	}
 	return postForm(apiBase, form, v)

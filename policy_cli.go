@@ -461,12 +461,21 @@ func deviceAuthForm(dev ssh.Signer, action string, now time.Time) (url.Values, e
 	}, nil
 }
 
-// deviceRequest is userRequest with the delegated device as the credential.
+// deviceRequest is userRequest with the delegated device as the credential. It signs v2:
+// "<ctx>p3sig/v2|<action>|<fp>|<ts>|<nonce>|<body hash>|<host>", so a captured auth covers
+// only this action with these fields, once (deviceAuthForm stays the v1 form for tests).
 func deviceRequest(apiBase, action string, dev ssh.Signer, account string, extra url.Values, v any) error {
-	form, err := deviceAuthForm(dev, action, time.Now())
+	form, err := deviceAuthFormV2(apiBase, dev, action, account, extra, time.Now())
 	if err != nil {
 		return err
 	}
+	return postForm(apiBase, form, v)
+}
+
+// deviceAuthFormV2 builds the whole device-signed request form (auth + fields), signed v2.
+func deviceAuthFormV2(apiBase string, dev ssh.Signer, action, account string, extra url.Values, now time.Time) (url.Values, error) {
+	fp := ssh.FingerprintSHA256(dev.PublicKey())
+	form := url.Values{}
 	for k, vals := range extra {
 		form[k] = vals
 	}
@@ -474,7 +483,18 @@ func deviceRequest(apiBase, action string, dev ssh.Signer, account string, extra
 		form.Set("account", account)
 	}
 	form.Set("action", action)
-	return postForm(apiBase, form, v)
+	form.Set("device_key", authorizedKey(dev.PublicKey()))
+	form.Set("ts", strconv.FormatInt(now.Unix(), 10))
+	m, err := requestV2Message(apiBase, form, fp)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := dev.Sign(nil, append([]byte(deviceAuthCtx), m...))
+	if err != nil {
+		return nil, fmt.Errorf("device %s did not sign the request: %w", fp, err)
+	}
+	form.Set("device_sig", base64.StdEncoding.EncodeToString(ssh.Marshal(sig)))
+	return form, nil
 }
 
 // ─── signers and device keys ─────────────────────────────────────────────────

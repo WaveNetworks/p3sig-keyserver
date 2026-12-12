@@ -671,7 +671,7 @@ type apiResponse struct {
 	Results json.RawMessage `json:"results"`
 }
 
-// pullInto signs "<machine>|<ts>", POSTs the action, and unmarshals results into v.
+// pullInto signs the v2 request message (principal = machine id), POSTs the action, and unmarshals results into v.
 func pullInto(apiBase, action, machine string, key ed25519.PrivateKey, extra url.Values, v any) error {
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	form := url.Values{}
@@ -681,7 +681,11 @@ func pullInto(apiBase, action, machine string, key ed25519.PrivateKey, extra url
 	form.Set("action", action)
 	form.Set("machine_id", machine)
 	form.Set("ts", ts)
-	if err := setRequestSigs(form, key, []byte(machine+"|"+ts)); err != nil {
+	m, err := requestV2Message(apiBase, form, machine)
+	if err != nil {
+		return err
+	}
+	if err := setRequestSigs(form, key, m); err != nil {
 		return err
 	}
 	return postForm(apiBase, form, v)
