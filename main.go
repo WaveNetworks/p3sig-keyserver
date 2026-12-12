@@ -56,6 +56,14 @@ func main() {
 		usage()
 		os.Exit(1)
 	}
+	if h, ok := commandHelp(os.Args[1:]); ok {
+		if h == "" {
+			fmt.Fprintf(os.Stderr, "error: unknown command %q\n", strings.Join(helpWords(os.Args[1:]), " "))
+			os.Exit(1)
+		}
+		fmt.Print(h)
+		return
+	}
 	var err error
 	switch os.Args[1] {
 	case "keygen":
@@ -849,8 +857,12 @@ func parseFlags(args []string) map[string]string {
 	return flags
 }
 
-func usage() {
-	fmt.Print(`p3sig — agent for p3sig.com (zero-knowledge vault + SSH CA)
+func usage() { fmt.Print(usageText()) }
+
+// usageText is the full help; `p3sig CMD [SUB] --help` prints its own lines
+// (commandHelp) so a help flag never starts the command it asks about.
+func usageText() string {
+	return (`p3sig — agent for p3sig.com (zero-knowledge vault + SSH CA)
 
 GETTING STARTED
   p3sig init                 Enroll this machine (guided): generate its key, walk you

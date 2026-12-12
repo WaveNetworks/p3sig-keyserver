@@ -95,6 +95,20 @@ jobs:
       - name: Install libfido2 runtime for the cgo linux build
         run: sudo apt-get update && sudo apt-get install -y gcc libfido2-1
 
+      # The docs tell users to run root/usb migrate/doctor: refuse to publish a
+      # binary that lacks one, and build the cgo linux target before GoReleaser
+      # so its flags fail here with a clear step name (task #3042).
+      - name: Release binary has every documented command
+        env:
+          CGO_ENABLED: "1"
+          CC: gcc
+          CGO_LDFLAGS_ALLOW: '-l:libfido2\.so\.1'
+        run: |
+          set -euo pipefail
+          go build -tags=libfido2 -ldflags "-X main.version=${GITHUB_REF_NAME#v}" -o "$RUNNER_TEMP/p3sig" .
+          "$RUNNER_TEMP/p3sig" root --help
+          P3SIG_BIN="$RUNNER_TEMP/p3sig" go test -run 'TestCommandHelp|TestBinaryHelp' -v .
+
       - name: Pull in notarized macOS artifacts
         uses: actions/download-artifact@v4
         with:

@@ -1,0 +1,16 @@
+// p3sig: let plugdev users mount a REMOVABLE stick with no desktop session
+// (task #3042). On a headless Linux box (ssh, no seat) udisks answers
+// filesystem-mount / -other-seat with auth_admin, so `p3sig usb migrate`,
+// `root init` and `doctor` could not open a vault stick without sudo.
+// Scope: removable drives only (udisks' drive.removable detail), members of
+// plugdev only, mount only. Internal disks and every other udisks action keep
+// their defaults. Installed by the deb/rpm and install.sh to
+// /usr/share/polkit-1/rules.d/ (polkit >= 0.106 JavaScript rules).
+polkit.addRule(function (action, subject) {
+    if ((action.id == "org.freedesktop.udisks2.filesystem-mount" ||
+         action.id == "org.freedesktop.udisks2.filesystem-mount-other-seat") &&
+        action.lookup("drive.removable") == "true" &&
+        subject.isInGroup("plugdev")) {
+        return polkit.Result.YES;
+    }
+});

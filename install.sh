@@ -45,12 +45,25 @@ trap 'rm -rf "$tmp"' EXIT
 echo "Downloading $asset …"
 curl -fsSL "$url" -o "$tmp/p3sig.tgz"
 tar -xzf "$tmp/p3sig.tgz" -C "$tmp" p3sig
+tar -xzf "$tmp/p3sig.tgz" -C "$tmp" packaging/50-p3sig-removable.rules 2>/dev/null || true
 
 if [ -w "$BINDIR" ]; then
   install -m 0755 "$tmp/p3sig" "$BINDIR/p3sig"
 else
   echo "Installing to $BINDIR (needs sudo)…"
   sudo install -m 0755 "$tmp/p3sig" "$BINDIR/p3sig"
+fi
+
+# Headless boxes (ssh, no desktop): let plugdev users mount a removable vault
+# stick, so `p3sig usb migrate` / `root init` / `doctor` never need sudo (task #3042).
+rule="$tmp/packaging/50-p3sig-removable.rules"
+if [ -f "$rule" ] && [ -d /usr/share/polkit-1/rules.d ]; then
+  if [ -w /usr/share/polkit-1/rules.d ]; then
+    install -m 0644 "$rule" /usr/share/polkit-1/rules.d/50-p3sig-removable.rules
+  else
+    sudo install -m 0644 "$rule" /usr/share/polkit-1/rules.d/50-p3sig-removable.rules
+  fi
+  id -nG 2>/dev/null | grep -qw plugdev || echo "note: add this user to the plugdev group to open vault sticks over ssh"
 fi
 
 echo "Installed: $("$BINDIR/p3sig" version 2>/dev/null || echo "$BINDIR/p3sig")"

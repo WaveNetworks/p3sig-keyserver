@@ -75,6 +75,15 @@ jobs:
           go-version: stable
       - name: Build a linux p3sig
         run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/p3sig" .
+      # the release's linux/amd64 target (libfido2 cgo) so a flag go refuses
+      # breaks main, not the next tag (v0.6.0, task #3042)
+      - name: Build the release cgo target + documented-command help
+        env:
+          CGO_LDFLAGS_ALLOW: '-l:libfido2\.so\.1'
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc libfido2-1
+          CGO_ENABLED=1 CC=gcc go build -tags=libfido2 -o "$RUNNER_TEMP/p3sig-fido" .
+          P3SIG_BIN="$RUNNER_TEMP/p3sig-fido" go test -run 'TestCommandHelp|TestBinaryHelp' -v .
       - name: Install ansible-core + community.docker
         run: |
           pipx install ansible-core
