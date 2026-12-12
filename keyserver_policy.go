@@ -404,6 +404,15 @@ func ksLocalServerID(f map[string]string, cfg *ksConfig) (string, error) {
 	if s := f["server"]; s != "" {
 		return s, nil
 	}
+	// --server-pub /etc/p3sig/keyserver.pub: the id from the root-owned public key
+	// file, so the root half of the pull timer never opens the TPM as root.
+	if p := f["server-pub"]; p != "" && p != "true" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		return ksServerIDFromPub(string(b))
+	}
 	ks, err := openKeystore()
 	if err != nil {
 		return "", err
@@ -606,6 +615,15 @@ func cmdKeyserverPolicyPull(f map[string]string, configPath string, out io.Write
 	if err != nil {
 		return err
 	}
+	if dst := f["fetch-only"]; dst != "" && dst != "true" {
+		// Timer half 1 (service user, holds the chip): verified here, installed by
+		// root with `policy apply --server-pub`, which verifies it again on its own.
+		if err := writeFileAtomic(dst, b, ksPolicyFileMode); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "fetched signed allowlist v%d for %s (verified under %s) to %s\n", a.Version, a.Account, next.RootFP, dst)
+		return nil
+	}
 	if st.RootFP != "" && a.Version == st.Version && next.PolicyHash == st.PolicyHash {
 		fmt.Fprintf(out, "signed allowlist v%d is already applied\n", a.Version)
 		return nil
@@ -659,4 +677,35 @@ func cmdKeyserverPolicyShow(f map[string]string, configPath string, out io.Write
 		fmt.Fprintf(out, "ignored: %d hand-added app(s) in %s\n", len(cfg.Apps), configPath)
 	}
 	return nil
+}
+
+// ksServerIDFromPub reads keyserver.pub in any form an install wrote: the signed
+// "<hybrid>.<pop>" line (the proof must verify), a bare hybrid key (ek || point),
+// or a bare 65-byte P-256 point from before the ML-KEM half existed.
+func ksServerIDFromPub(line string) (string, error) {
+	s := strings.Join(strings.Fields(line), "")
+	if strings.Contains(s, ".") {
+		if err := ksVerifySignedPub(s); err != nil {
+			return "", fmt.Errorf("keyserver.pub: %w", err)
+		}
+		s = s[:strings.Index(s, ".")]
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return "", fmt.Errorf("keyserver.pub: not base64")
+	}
+	switch len(raw) {
+	case ksHybridPubLen:
+		point, _, err := ksSplitPub(raw)
+		if err != nil {
+			return "", fmt.Errorf("keyserver.pub: %w", err)
+		}
+		return ksServerID(point), nil
+	case 65:
+		if raw[0] != 4 {
+			return "", fmt.Errorf("keyserver.pub: not an uncompressed P-256 point")
+		}
+		return ksServerID(raw), nil
+	}
+	return "", fmt.Errorf("keyserver.pub: %d bytes is neither a hybrid key nor a P-256 point", len(raw))
 }

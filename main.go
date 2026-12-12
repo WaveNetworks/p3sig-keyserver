@@ -1005,13 +1005,15 @@ KEY SERVER (shared-hosting fallback tier; needs a TPM)
                              Where your dongle is: review the allowlist the Apps page drafted
                              for that key server, sign it, store it on p3sig.com and write the
                              envelope to carry to the key server (policy apply).
-  p3sig keyserver policy apply --file BUNDLE.json [--root FP] [--config FILE]
+  p3sig keyserver policy apply --file BUNDLE.json [--root FP] [--server-pub FILE] [--config FILE]
                              Install the allowlist signed by your policy root (from the
                              Apps page). --root pins the root the first time; after that a
                              hand-edited "apps" block in keyserver.json is ignored.
-  p3sig keyserver policy pull [--root FP] [--url API] [--config FILE]
+                             --server-pub takes the server id from keyserver.pub (no TPM).
+  p3sig keyserver policy pull [--root FP] [--url API] [--config FILE] [--fetch-only FILE]
                              Fetch this key server's signed allowlist, sealed to its chip;
-                             Verified under the pinned root like apply (cron-able).
+                             verified under the pinned root like apply. --fetch-only writes
+                             the verified envelope for root to apply (the 15-min timer).
   p3sig keyserver policy show [--config FILE]
                              Trust root, signed allowlist version, which app may unlock from where.
   p3sig keyserver seal --pub B64 [--pub B64] --in values.json --out cache.enc

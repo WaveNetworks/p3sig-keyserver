@@ -1,0 +1,33 @@
+# p3sig key-server allowlist pull (task #2983 step 2). Brings the allowlist the
+# owner signed on the Apps page to this key server without a hand step.
+#  1. ExecStart, as p3sig-ks (it holds the chip): fetch the envelope sealed to the
+#     chip point, open it, verify it under the pinned root, write it to the state dir.
+#  2. ExecStartPost, as root: `policy apply` verifies it AGAIN on its own (server id
+#     from the root-owned keyserver.pub, no TPM) and installs it in /etc/p3sig, so a
+#     compromised service user cannot install anything the owner's root did not sign.
+#  3. SIGHUP the key server so it serves the signed apps.
+# Runs only once a root is pinned (the owner's first `policy pull --root FP` or
+# `policy apply --root FP`); refused bundles change nothing and fail this unit.
+[Unit]
+Description=Pull the p3sig key server's signed allowlist
+After=network-online.target p3sig-keyserver.service
+Wants=network-online.target
+ConditionPathExists=/etc/p3sig/keyserver-policy-state.json
+
+[Service]
+Type=oneshot
+User=p3sig-ks
+Group=p3sig-ks
+SupplementaryGroups=tss
+Environment=HOME=/var/lib/p3sig-keyserver
+Environment=P3SIG_TPM_DIR=/var/lib/p3sig-keyserver/tpm
+ExecStart=/usr/local/bin/p3sig keyserver policy pull --config /etc/p3sig/keyserver.json --fetch-only /var/lib/p3sig-keyserver/allowlist-pulled.json
+ExecStartPost=+/usr/local/bin/p3sig keyserver policy apply --config /etc/p3sig/keyserver.json --server-pub /etc/p3sig/keyserver.pub --file /var/lib/p3sig-keyserver/allowlist-pulled.json
+ExecStartPost=+/bin/systemctl reload p3sig-keyserver
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+ProtectSystem=strict
+ReadWritePaths=/var/lib/p3sig-keyserver
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes

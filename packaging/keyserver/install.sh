@@ -4,8 +4,16 @@
 # script (or pass its path as $1). Safe to re-run: it keeps the existing chip key,
 # config and app allowlist.
 #
-# Afterwards: publish 127.0.0.1:8787 (Tailscale Funnel or Cloudflare Tunnel) and add
-# apps to /etc/p3sig/keyserver.json, then `systemctl reload p3sig-keyserver`.
+# Afterwards: publish 127.0.0.1:8787 (Tailscale Funnel or Cloudflare Tunnel), register
+# the key server on p3sig.com Apps, sign its allowlist there (`p3sig keyserver policy
+# sign`), and pin your policy root once here:
+#   sudo -u p3sig-ks env HOME=/var/lib/p3sig-keyserver P3SIG_TPM_DIR=/var/lib/p3sig-keyserver/tpm \
+#     p3sig keyserver policy pull --config /etc/p3sig/keyserver.json --root SHA256:… \
+#     --fetch-only /var/lib/p3sig-keyserver/allowlist-pulled.json
+#   p3sig keyserver policy apply --config /etc/p3sig/keyserver.json --root SHA256:… \
+#     --server-pub /etc/p3sig/keyserver.pub --file /var/lib/p3sig-keyserver/allowlist-pulled.json
+# From then on p3sig-ks-allowlist-pull.timer keeps it current every 15 minutes and a
+# hand-edited "apps" block in keyserver.json is ignored.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -48,9 +56,13 @@ echo "$POINT" > /etc/p3sig/keyserver.pub
 chmod 0644 /etc/p3sig/keyserver.pub
 
 install -m 0644 "$HERE/p3sig-keyserver.service" /etc/systemd/system/p3sig-keyserver.service
+install -m 0644 "$HERE/p3sig-ks-allowlist-pull.service" /etc/systemd/system/p3sig-ks-allowlist-pull.service
+install -m 0644 "$HERE/p3sig-ks-allowlist-pull.timer" /etc/systemd/system/p3sig-ks-allowlist-pull.timer
 systemctl daemon-reload
 systemctl enable --now p3sig-keyserver
 systemctl restart p3sig-keyserver
+# Idle (ConditionPathExists) until a policy root is pinned, then keeps the signed allowlist current.
+systemctl enable --now p3sig-ks-allowlist-pull.timer
 
 echo "key server running on 127.0.0.1:8787"
 echo "how often apps need it: sudo -u p3sig-ks p3sig keyserver stats --config /etc/p3sig/keyserver.json"
