@@ -308,6 +308,8 @@ func cmdUSB(sub string, f map[string]string) error {
 		return cmdUSBMigrate(f, in)
 	case "add":
 		return usbAdd(f, in)
+	case "wipe":
+		return usbWipe(f, in)
 	case "name": // p3sig usb name NEWNAME [--drive PATH]
 		name := cleanStickName(f["name"])
 		if name == "" {
@@ -337,7 +339,7 @@ func cmdUSB(sub string, f map[string]string) error {
 		}
 		return cloneTo(map[string]string{"drive": f["to"]}, in, key, pass, firstNonEmpty(cleanStickName(f["name"]), "SPARE"))
 	}
-	return errors.New("usage: p3sig usb init [--from KEYFILE] [--drive PATH] [--register-with KEY] | p3sig usb add [--name SPARE] [--separate] | p3sig usb name --name NAME [--drive PATH] | p3sig usb migrate [--drive PATH] [--key-file PATH] | p3sig usb migrate --finish | p3sig usb clone [--drive FROM] [--to PATH] | p3sig usb register [--drive PATH] [--register-with KEY]")
+	return errors.New("usage: p3sig usb init [--from KEYFILE] [--drive PATH] [--register-with KEY] | p3sig usb add [--name SPARE] [--separate] | p3sig usb wipe [--drive A,B] | p3sig usb name --name NAME [--drive PATH] | p3sig usb migrate [--drive PATH] [--key-file PATH] | p3sig usb migrate --finish | p3sig usb clone [--drive FROM] [--to PATH] | p3sig usb register [--drive PATH] [--register-with KEY]")
 }
 
 // cloneTo copies key onto another stick under the SAME passphrase (one passphrase

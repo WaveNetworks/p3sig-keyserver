@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -122,5 +124,38 @@ func TestStickNames(t *testing.T) {
 	}
 	if st, err := usbState(d); err != nil || st != "blank" {
 		t.Fatalf("a named stick with no key is still blank: %q %v", st, err)
+	}
+}
+
+func TestUSBWipeRemovesOnlyP3sigFiles(t *testing.T) {
+	resetRun(t)
+	d := filepath.Join(t.TempDir(), "P3SIG-DAILY")
+	os.MkdirAll(d, 0o700)
+	_, k, _ := ed25519.GenerateKey(rand.Reader)
+	if err := storeOnUSB(d, k, []byte("one-pass-123"), Argon2Params{MemKiB: 64, Time: 1, Par: 1}); err != nil {
+		t.Fatal(err)
+	}
+	nameStick(d, "DAILY")
+	os.WriteFile(filepath.Join(d, "holiday.jpg"), []byte("mine"), 0o600)
+	os.WriteFile(filepath.Join(d, vcContainerFile), []byte("old"), 0o600)
+	stop := bufio.NewReader(strings.NewReader("no\n"))
+	if err := usbWipe(map[string]string{"drive": d, "force": "true"}, stop); err != nil || !fileExists(usbKeyPath(d)) {
+		t.Fatalf("anything but WIPE must change nothing: %v", err)
+	}
+	if err := usbWipe(map[string]string{"drive": d, "force": "true"}, bufio.NewReader(strings.NewReader("WIPE\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if len(p3sigStickFiles(d)) != 0 || fileExists(filepath.Join(d, usbDir)) {
+		t.Fatalf("left: %v", p3sigStickFiles(d))
+	}
+	if !fileExists(filepath.Join(d, "holiday.jpg")) {
+		t.Fatal("other files must stay")
+	}
+}
+
+func TestDescribeResetInPlainWords(t *testing.T) {
+	got := describeReset(map[string]int{"p3sig_secrets": 3, "p3sig_policy_roots": 1, "p3sig_keys": 0})
+	if !strings.Contains(got, "3  secrets") || !strings.Contains(got, "1  policy root") || strings.Contains(got, "keys") {
+		t.Fatalf("%q", got)
 	}
 }
