@@ -314,7 +314,14 @@ func TestDoctorFindAndUnlockSticks(t *testing.T) {
 		t.Fatalf("found %+v", st)
 	}
 	answers := map[string]string{"DAILY": "daily-pass", "SAFE": "wrong-pass"}
-	unlockSticks(st, f, func(p string) (string, error) { return answers[strings.SplitN(p, " ", 2)[0]], nil })
+	unlockSticks(st, f, func(p string) (string, error) {
+		for label, a := range answers {
+			if strings.Contains(p, "("+label+";") {
+				return a, nil
+			}
+		}
+		return "", nil
+	})
 	if st[0].Key == nil || !st[0].Key.Equal(k) || st[0].FP != keyFPOf(k) {
 		t.Fatalf("DAILY not unlocked: %+v", st[0])
 	}

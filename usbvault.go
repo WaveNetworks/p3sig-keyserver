@@ -178,6 +178,15 @@ func pickUSB(f map[string]string, in *bufio.Reader, wantKey bool, label string) 
 	if len(cands) == 0 {
 		return "", fmt.Errorf("no %s found — plug it in (or name it: --drive PATH)", label)
 	}
+	// Reading a key: one stick, or sticks that hold the same key, need no question.
+	if wantKey && (len(cands) == 1 || sameKey(cands)) {
+		if len(cands) > 1 {
+			fmt.Printf("Using %s (%s holds the same key).\n", driveName(cands[0]), driveName(cands[1]))
+		} else {
+			fmt.Printf("Using %s.\n", driveName(cands[0]))
+		}
+		return cands[0], nil
+	}
 	for i, c := range cands {
 		fmt.Printf("  [%d] %s\n", i+1, c)
 	}
@@ -236,6 +245,12 @@ func cmdUSB(sub string, f map[string]string) error {
 	in := bufio.NewReader(os.Stdin)
 	switch sub {
 	case "init":
+		fmt.Print("This makes your vault key and puts the same key on two USB sticks: DAILY (stays with you) and SAFE (goes in a safe).\n" + onePassphraseNote + "\n")
+		if f["drive"] == "" {
+			if blanks := blankSticks(); len(blanks) == 2 {
+				return usbInitBoth(f, in, blanks)
+			}
+		}
 		drive, err := pickUSB(f, in, false, "DAILY stick")
 		if err != nil {
 			return err
@@ -249,9 +264,7 @@ func cmdUSB(sub string, f map[string]string) error {
 		switch {
 		case st == "p3sig":
 			fmt.Printf("%s already holds a p3sig key — resuming with it (nothing is overwritten).\n", drive)
-			p, _ := readPassphrase("DAILY passphrase: ")
-			pass = []byte(p)
-			if key, err = readUSBKey(drive, pass); err != nil {
+			if key, pass, err = readStickKey(drive); err != nil {
 				return err
 			}
 		case f["from"] != "" && f["from"] != "true":
@@ -264,7 +277,7 @@ func cmdUSB(sub string, f map[string]string) error {
 			}
 		}
 		if pass == nil {
-			if pass, err = newUSBPassphrase("DAILY"); err != nil {
+			if pass, err = newUSBPassphrase("New passphrase for your USB sticks"); err != nil {
 				return err
 			}
 		}
@@ -273,11 +286,11 @@ func cmdUSB(sub string, f map[string]string) error {
 		}
 		pub, _ := ssh.NewPublicKey(key.Public())
 		fmt.Printf("DAILY ready: %s\n", ssh.FingerprintSHA256(pub))
-		fmt.Println("\nNow unplug DAILY, plug the SAFE stick and press Enter (Ctrl-C to do it later with `p3sig usb clone`).")
+		fmt.Println("\nStep 1 of 2 done. Now plug the SAFE stick (DAILY can stay plugged in) and press Enter.\nSafe to stop here: `p3sig usb clone` makes SAFE later, with the same passphrase.")
 		if _, err := in.ReadString('\n'); err != nil {
 			return nil
 		}
-		if err := cloneTo(f, in, key); err != nil {
+		if err := cloneTo(f, in, key, pass); err != nil {
 			return err
 		}
 		return usbRegister(f, key)
@@ -294,24 +307,23 @@ func cmdUSB(sub string, f map[string]string) error {
 		if err != nil {
 			return err
 		}
-		p, _ := readPassphrase("Its passphrase: ")
-		key, err := readUSBKey(src, []byte(p))
+		key, pass, err := readStickKey(src)
 		if err != nil {
 			return err
 		}
-		fmt.Println("Unplug it, plug the stick to copy TO and press Enter.")
-		in.ReadString('\n')
-		return cloneTo(map[string]string{"drive": f["to"]}, in, key)
+		if f["to"] == "" && !hasBlankStick() {
+			fmt.Println("Plug the stick to copy TO (you can leave this one plugged in) and press Enter.")
+			in.ReadString('\n')
+		}
+		return cloneTo(map[string]string{"drive": f["to"]}, in, key, pass)
 	}
 	return errors.New("usage: p3sig usb init [--from KEYFILE] [--drive PATH] [--register-with KEY] | p3sig usb migrate [--drive PATH] [--key-file PATH] | p3sig usb migrate --finish | p3sig usb clone [--drive FROM] [--to PATH] | p3sig usb register [--drive PATH] [--register-with KEY]")
 }
 
-func cloneTo(f map[string]string, in *bufio.Reader, key ed25519.PrivateKey) error {
+// cloneTo copies key onto another stick under the SAME passphrase (one passphrase
+// for the sticks, owner 12-12).
+func cloneTo(f map[string]string, in *bufio.Reader, key ed25519.PrivateKey, pass []byte) error {
 	drive, err := pickUSB(f, in, false, "SAFE stick")
-	if err != nil {
-		return err
-	}
-	pass, err := newUSBPassphrase("SAFE")
 	if err != nil {
 		return err
 	}
@@ -320,7 +332,7 @@ func cloneTo(f map[string]string, in *bufio.Reader, key ed25519.PrivateKey) erro
 	}
 	pub, _ := ssh.NewPublicKey(key.Public())
 	fp := ssh.FingerprintSHA256(pub)
-	fmt.Printf("SAFE ready and verified: %s (same key as DAILY). Keep it somewhere else.\n\n", fp)
+	fmt.Printf("%s ready and checked: %s, same key and same passphrase as the first stick. Keep it somewhere else.\n\n", driveName(drive), fp)
 	return nil
 }
 
@@ -481,8 +493,7 @@ func usbKey(spec string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, _ := readPassphrase("Vault stick passphrase: ")
-	key, err := readUSBKey(drive, []byte(p))
+	key, _, err := readStickKey(drive)
 	if err != nil {
 		return nil, err
 	}
@@ -511,4 +522,70 @@ func setAddKeySigs(form url.Values, old ed25519.PrivateKey, newPub, ts string) e
 	form.Set("add_sig", f.Get("signature"))
 	form.Set("add_sig_pq", f.Get("signature_pq"))
 	return nil
+}
+
+// blankSticks: plugged removable drives that are blank or already hold a p3sig key.
+func blankSticks() []string {
+	var out []string
+	for _, m := range removableMounts() {
+		if st, err := usbState(m); err == nil && (st == "blank" || st == "p3sig") {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func hasBlankStick() bool {
+	for _, m := range removableMounts() {
+		if st, err := usbState(m); err == nil && st == "blank" {
+			return true
+		}
+	}
+	return false
+}
+
+// usbInitBoth: two sticks plugged = one run, one passphrase, both written and checked.
+func usbInitBoth(f map[string]string, in *bufio.Reader, sticks []string) error {
+	daily, safe := sticks[0], sticks[1]
+	if stickLabel(safe) == "DAILY" || stickLabel(daily) == "SAFE" {
+		daily, safe = safe, daily
+	}
+	if !confirm(in, fmt.Sprintf("Use %s as DAILY and %s as SAFE?", daily, safe)) {
+		return errors.New("stopped; nothing was written")
+	}
+	var key ed25519.PrivateKey
+	var pass []byte
+	var err error
+	for _, d := range []string{daily, safe} { // resume: a stick that already holds a key keeps it
+		if st, _ := usbState(d); st == "p3sig" {
+			fmt.Printf("%s already holds a p3sig key — using it (nothing is overwritten).\n", d)
+			if key, pass, err = readStickKey(d); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if key == nil {
+		if f["from"] != "" && f["from"] != "true" {
+			if key, err = loadKeyFile(f["from"]); err != nil {
+				return fmt.Errorf("--from: %w", err)
+			}
+		} else if _, key, err = ed25519.GenerateKey(rand.Reader); err != nil {
+			return err
+		}
+	}
+	if pass == nil {
+		if pass, err = newUSBPassphrase("New passphrase for your USB sticks"); err != nil {
+			return err
+		}
+	}
+	for i, d := range []string{daily, safe} {
+		if err := storeOnUSB(d, key, pass, DefaultArgon2); err != nil {
+			return err
+		}
+		fmt.Printf("Step %d of 2: %s holds your vault key and opens with your passphrase (read back and checked).\n", i+1, d)
+	}
+	pub, _ := ssh.NewPublicKey(key.Public())
+	fmt.Printf("Both sticks ready: %s. Put SAFE away with the written passphrase.\n\n", ssh.FingerprintSHA256(pub))
+	return usbRegister(f, key)
 }

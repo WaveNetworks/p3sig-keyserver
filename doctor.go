@@ -581,11 +581,18 @@ func findSticks(f map[string]string) []doctorStick {
 // unlockSticks asks each stick's passphrase (usb: format) or reads the key of an
 // already-open VeraCrypt container (--vc-key, default the old vault-usb.sh path).
 func unlockSticks(sticks []doctorStick, f map[string]string, ask func(string) (string, error)) {
+	var last []byte
 	for i := range sticks {
 		s := &sticks[i]
 		switch s.Format {
 		case "usb":
-			p, err := ask(fmt.Sprintf("%s passphrase (Enter to skip): ", firstNonEmpty(s.Label, s.Drive)))
+			if last != nil { // one passphrase for the sticks: try the one that opened the other stick
+				if k, err := readUSBKey(s.Drive, last); err == nil {
+					s.Key = k
+					continue
+				}
+			}
+			p, err := ask(fmt.Sprintf("Passphrase for your USB sticks (%s; Enter to skip): ", firstNonEmpty(s.Label, s.Drive)))
 			if err != nil || p == "" {
 				s.Note = "skipped"
 				continue
@@ -595,6 +602,10 @@ func unlockSticks(sticks []doctorStick, f map[string]string, ask func(string) (s
 				s.Note = err.Error()
 				continue
 			}
+			if last != nil {
+				s.Note = "opens with a different passphrase from the other stick (one passphrase for both is the rule)"
+			}
+			last = []byte(p)
 			s.Key = k
 		case "veracrypt":
 			// An already-open container (old vault-usb.sh), else open it in memory.

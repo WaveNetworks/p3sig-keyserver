@@ -74,82 +74,123 @@ func legacyPublicFP(drive string) string {
 	return fp
 }
 
+// cmdUSBMigrate converts every plugged old-format stick in one run (owner 12-12:
+// "I shouldn't have to do things twice if I have both usb's plugged in"), ending
+// with one passphrase for both sticks.
 func cmdUSBMigrate(f map[string]string, in *bufio.Reader) error {
 	if f["finish"] == "true" {
 		return cmdUSBMigrateFinish(f)
 	}
-	drive, err := pickLegacyUSB(f, in)
-	if err != nil {
-		return err
+	var drives []string
+	if d := f["drive"]; d != "" && d != "true" {
+		if _, err := os.Stat(legacyContainer(d)); err != nil {
+			return fmt.Errorf("%s has no %s — nothing to migrate", d, vcContainerFile)
+		}
+		drives = []string{d}
+	} else {
+		for _, m := range removableMounts() {
+			if _, err := os.Stat(legacyContainer(m)); err == nil {
+				drives = append(drives, m)
+			}
+		}
 	}
-	label := firstNonEmpty(stickLabel(drive), "stick")
-	wantFP := legacyPublicFP(drive)
+	if len(drives) == 0 {
+		return errors.New("no old-format p3sig stick (p3sig-vault.hc) is plugged in — plug it in, or name it: --drive PATH")
+	}
+	fmt.Print("Your sticks use the old format: a VeraCrypt container made when the sticks were set up.\n" +
+		"This moves your vault key to the p3sig format on each stick. The container is read in memory\n" +
+		"and left untouched until `p3sig usb migrate --finish`.\n" +
+		"At the end, ONE passphrase unlocks both sticks. Write it down; keep it with the SAFE stick.\n\n")
+	var vcTried [][]byte
+	defer func() {
+		for _, p := range vcTried {
+			wipeBytes(p)
+		}
+	}()
+	for i, d := range drives {
+		if len(drives) > 1 {
+			fmt.Printf("Stick %d of %d: %s\n", i+1, len(drives), driveName(d))
+		}
+		if err := migrateOne(d, f, in, &vcTried); err != nil {
+			return fmt.Errorf("%s: %w", driveName(d), err)
+		}
+	}
+	if len(drives) == 1 && f["drive"] == "" {
+		fmt.Println("Only one old-format stick is plugged in. Plug the other and run `p3sig usb migrate` again; use the same passphrase.")
+	}
+	fmt.Println("When both sticks are done and `p3sig doctor` passes, remove the old containers: p3sig usb migrate --finish")
+	return nil
+}
 
+func migrateOne(drive string, f map[string]string, in *bufio.Reader, vcTried *[][]byte) error {
+	name := driveName(drive)
+	wantFP := legacyPublicFP(drive)
 	if _, err := os.Stat(usbKeyPath(drive)); err == nil { // already done: just prove it
-		p, _ := readPassphrase(label + " p3sig passphrase: ")
-		key, err := readUSBKey(drive, []byte(p))
+		key, _, err := readStickKey(drive)
 		if err != nil {
 			return err
 		}
 		defer wipeBytes(key)
 		if fp := edFP(key.Public().(ed25519.PublicKey)); wantFP != "" && fp != wantFP {
-			return fmt.Errorf("%s holds %s in the new format but PUBLIC-KEY.txt says %s — run `p3sig doctor`", drive, fp, wantFP)
+			return fmt.Errorf("holds %s in the new format but PUBLIC-KEY.txt says %s — run `p3sig doctor`", fp, wantFP)
 		}
-		fmt.Printf("%s is already migrated (%s). When both sticks are: p3sig usb migrate --finish\n", label, wantFP)
+		fmt.Printf("%s is already in the p3sig format (%s).\n\n", name, wantFP)
 		return nil
 	}
-
 	var key ed25519.PrivateKey
-	var vcPass []byte
-	defer func() { wipeBytes(key); wipeBytes(vcPass) }()
+	var err error
+	defer func() { wipeBytes(key) }()
 	if kf := f["key-file"]; kf != "" && kf != "true" {
 		if key, err = loadKeyFile(kf); err != nil {
 			return fmt.Errorf("--key-file: %w", err)
 		}
 	} else {
-		fmt.Printf("Opening %s on %s in memory (no VeraCrypt, no mount, nothing changes on the stick).\n", vcContainerFile, drive)
-		for try := 0; try < 3; try++ {
-			p, _ := readPassphrase(label + " VeraCrypt passphrase: ")
-			vcPass = []byte(p)
-			key, err = readVCKey(legacyContainer(drive), vcPass)
+		var vcPass []byte
+		for _, p := range *vcTried { // the other stick's container passphrase, tried quietly first
+			if k, err := readVCKey(legacyContainer(drive), p); err == nil {
+				key, vcPass = k, p
+				break
+			}
+		}
+		for try := 0; key == nil && try < 3; try++ {
+			p, _ := readPassphrase(name + ": passphrase of the old VeraCrypt container (set when this stick was made): ")
+			k, err := readVCKey(legacyContainer(drive), []byte(p))
 			if err == nil {
+				key, vcPass = k, []byte(p)
+				*vcTried = append(*vcTried, vcPass)
 				break
 			}
 			if !errors.Is(err, errVCPassphrase) {
 				return fmt.Errorf("%v\nIf it opens in VeraCrypt itself, open it there and run: p3sig usb migrate --drive %s --key-file <mounted>/p3sig-root.key", err, drive)
 			}
-			fmt.Println("That passphrase did not open it.")
+			fmt.Println("That passphrase did not open it. Nothing changed; try again.")
 		}
-		if err != nil {
-			return err
+		if key == nil {
+			return errors.New("could not open the old container. Nothing changed")
+		}
+		if stickPass == nil && len(vcPass) >= 8 && os.Getenv("P3SIG_PASSPHRASE") == "" &&
+			confirm(in, "Keep this passphrase as the one passphrase for both sticks?") {
+			stickPass = append([]byte(nil), vcPass...)
 		}
 	}
 	fp := edFP(key.Public().(ed25519.PublicKey))
 	switch {
 	case wantFP == "":
-		fmt.Printf("warning: %s has no readable PUBLIC-KEY.txt to compare with; the key inside is %s\n", drive, fp)
+		fmt.Printf("warning: %s has no readable PUBLIC-KEY.txt to compare with; the key inside is %s\n", name, fp)
 	case fp != wantFP:
 		return fmt.Errorf("the key inside is %s but the stick's PUBLIC-KEY.txt says %s — not migrating this stick", fp, wantFP)
-	default:
-		fmt.Printf("Key inside matches PUBLIC-KEY.txt: %s\n", fp)
 	}
-
-	var pass []byte
-	if p, ok := os.LookupEnv("P3SIG_PASSPHRASE"); ok {
-		pass = []byte(p)
-	} else if vcPass != nil && len(vcPass) >= 8 && confirm(in, "Keep the same passphrase for the new format?") {
-		pass = append([]byte(nil), vcPass...)
-	} else if pass, err = newUSBPassphrase("New " + label); err != nil {
+	if stickPass == nil {
+		if p, ok := os.LookupEnv("P3SIG_PASSPHRASE"); ok {
+			stickPass = []byte(p)
+		} else if stickPass, err = newUSBPassphrase("New passphrase for your USB sticks"); err != nil {
+			return err
+		}
+	}
+	if err := storeOnUSBAllow(drive, key, stickPass, DefaultArgon2, vcLegacyFiles); err != nil {
 		return err
 	}
-	defer wipeBytes(pass)
-	if err := storeOnUSBAllow(drive, key, pass, DefaultArgon2, vcLegacyFiles); err != nil {
-		return err
-	}
-	fmt.Printf("%s migrated and verified: %s now holds the key in the p3sig format (read back, unwraps to %s).\n"+
-		"The VeraCrypt container is still on the stick; nothing was deleted.\n\n"+
-		"Next: plug the other stick and run `p3sig usb migrate` again (or `p3sig usb clone` onto a blank one).\n"+
-		"When both are done and `p3sig doctor` passes: p3sig usb migrate --finish\n", label, usbKeyPath(drive), fp)
+	fmt.Printf("%s done: your vault key (%s) is on it in the p3sig format and opens with your sticks' passphrase (read back and checked). The old container is still there.\n\n", name, fp)
 	return nil
 }
 

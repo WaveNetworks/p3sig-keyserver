@@ -5,8 +5,8 @@ package main
 //	p3sig root init     a NEW root with its own seed (never derived from the vault
 //	                    seed: losing one must not give the other), hybrid Ed25519 +
 //	                    ML-DSA-65 (docs/post-quantum.md §4.4), written as its own
-//	                    passphrase-wrapped file P3SIG/root.p3w on the vault sticks
-//	                    (DAILY, then SAFE) next to the vault key, which stays put.
+//	                    file P3SIG/root.p3w on every plugged vault stick, wrapped with
+//	                    the sticks' own passphrase (one passphrase, owner 12-12).
 //	p3sig root rotate   the signed handover: the OLD root and the NEW root both sign
 //	                    "root vN+1 = <pk>" (root_chain.go), the server checks it
 //	                    (policyRootHandover) and publishes the chain, and pinned
@@ -39,9 +39,8 @@ import (
 )
 
 const (
-	rootKeyFile    = "root.p3w"
-	rootPubFile    = "ROOT-PUBLIC-KEY.txt"
-	rootPassPrompt = "Policy root passphrase: "
+	rootKeyFile = "root.p3w"
+	rootPubFile = "ROOT-PUBLIC-KEY.txt"
 )
 
 func isRootSpec(spec string) bool { return spec == "root" || strings.HasPrefix(spec, "root:") }
@@ -112,7 +111,7 @@ func readRootFile(path string, passphrase []byte) (ed25519.PrivateKey, error) {
 	}
 	raw, err := UnwrapPassphrase(blob, passphrase)
 	if err != nil {
-		return nil, errors.New("wrong policy root passphrase (or the root file is damaged)")
+		return nil, errors.New("wrong passphrase (or the root file is damaged)")
 	}
 	if len(raw) != ed25519.PrivateKeySize {
 		return nil, errors.New("the root file does not hold an Ed25519 key")
@@ -139,9 +138,16 @@ func rootSpecKey(spec string) (ed25519.PrivateKey, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("no policy root at %s (run `p3sig root init`): %w", path, err)
 	}
-	p, _ := readPassphrase(rootPassPrompt)
-	k, err := readRootFile(path, []byte(p))
-	if err != nil {
+	what := "the policy root file " + path
+	if !strings.HasSuffix(arg, ".p3w") {
+		what = "your policy root on " + driveName(filepath.Dir(filepath.Dir(path)))
+	}
+	var k ed25519.PrivateKey
+	if _, err := unlockOnStick(what, func(p []byte) error {
+		var err error
+		k, err = readRootFile(path, p)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	rootKeyCache[spec] = k
@@ -171,13 +177,16 @@ func cmdRoot(sub string, f map[string]string) error {
 		fmt.Print(describeRoot(st))
 		return nil
 	}
+	fmt.Print("This hands your account from its current policy root to the new one on your sticks.\n" +
+		"Both sign the handover, so it opens two keys on your sticks with your sticks' passphrase.\n" +
+		"Your machines follow by themselves on their next check-in; nothing else changes.\n\n")
 	old, err := loadRootKey(firstNonEmpty(f["old-root-key"], f["root-key"]))
 	if err != nil {
-		return fmt.Errorf("--old-root-key (the root agents are pinned to today): %w", err)
+		return fmt.Errorf("could not open the current root (--old-root-key): %w", err)
 	}
 	next, err := loadRootKey(firstNonEmpty(f["new-root-key"], "root"))
 	if err != nil {
-		return fmt.Errorf("--new-root-key (from `p3sig root init`): %w", err)
+		return fmt.Errorf("could not open the new root (--new-root-key; made by `p3sig root init`): %w", err)
 	}
 	var exp int64
 	if f["expires"] != "" {
@@ -189,7 +198,7 @@ func cmdRoot(sub string, f map[string]string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("policy root handed over: v%d %s -> %s\n", res.Version, res.PrevPin, res.NewPin)
+	fmt.Printf("Done: your account's policy root is now %s (was %s, version %d).\n", res.NewPin, res.PrevPin, res.Version)
 	fmt.Printf("re-signed under the new root: %d delegation(s), %d freshness key(s), revocation list v%d\n", res.Delegations, res.Freshness, res.Revocations)
 	fmt.Println("Pinned machines follow the signed handover on their next pull — nothing to re-pin.")
 	return nil
@@ -209,37 +218,83 @@ func loadRootKey(spec string) (rootKey, error) {
 	return rootKey{SSH: s, PQ: h}, nil
 }
 
+// cmdRootInit makes the policy root and puts it on every plugged vault stick in
+// one run, locked with the sticks' own passphrase (one passphrase, owner 12-12).
+// A root already on a stick is copied to the others, never replaced, so running
+// it again with the other stick plugged finishes the job.
 func cmdRootInit(f map[string]string) error {
-	key, h, err := newRootKey()
-	if err != nil {
-		return err
-	}
-	pass, err := newUSBPassphrase("Policy root (its OWN passphrase, not the vault stick's)")
-	if err != nil {
-		return err
-	}
-	pin := rootPQFingerprint(h.PublicKey())
 	if out := f["out"]; out != "" {
+		key, h, err := newRootKey()
+		if err != nil {
+			return err
+		}
+		pass, err := newUSBPassphrase("Passphrase for the root file")
+		if err != nil {
+			return err
+		}
 		if err := writeRootFile(out, key, pass, DefaultArgon2); err != nil {
 			return err
 		}
-		fmt.Printf("policy root written to %s\npost-quantum pin: %s\n", out, pin)
+		fmt.Printf("policy root written to %s\npost-quantum pin: %s\n", out, rootPQFingerprint(h.PublicKey()))
 		return nil
 	}
-	in := bufio.NewReader(os.Stdin)
-	for _, label := range []string{"DAILY", "SAFE"} {
-		fmt.Printf("Plug in the %s vault stick.\n", label)
-		drive, err := pickUSB(map[string]string{"drive": f[strings.ToLower(label)]}, in, true, label+" vault stick")
-		if err != nil {
-			return fmt.Errorf("%s: %w", label, err)
+	var drives []string
+	for _, l := range []string{"daily", "safe"} {
+		if d := f[l]; d != "" && d != "true" {
+			drives = append(drives, d)
 		}
-		if err := writeRootFile(filepath.Join(drive, usbDir, rootKeyFile), key, pass, DefaultArgon2); err != nil {
-			return fmt.Errorf("%s: %w", label, err)
-		}
-		fmt.Printf("%s: policy root written and read back (%s)\n", label, filepath.Join(drive, usbDir, rootKeyFile))
 	}
-	fmt.Printf("New policy root: %s\nIt is separate from your vault key. Hand your account over to it (old root signs too):\n"+
-		"  p3sig root rotate --old-root-key usb --new-root-key root\n", pin)
+	if len(drives) == 0 {
+		drives = keySticks()
+	}
+	if len(drives) == 0 {
+		return errors.New("no vault stick is plugged in. Plug in your sticks (made by `p3sig usb init`) and run this again")
+	}
+	if len(drives) > 1 && !sameKey(drives) {
+		return errors.New("the plugged sticks hold different vault keys. Plug only your own two sticks (`p3sig doctor` shows what each holds)")
+	}
+	var key ed25519.PrivateKey
+	for _, d := range drives { // resume: copy an existing root, never make a second one
+		path := filepath.Join(d, usbDir, rootKeyFile)
+		if _, err := os.Stat(path); err == nil {
+			k, err := rootSpecKey("root:" + d)
+			if err != nil {
+				return err
+			}
+			key = k
+			fmt.Printf("%s already holds your policy root; copying it to the other stick.\n", driveName(d))
+			break
+		}
+	}
+	if key == nil {
+		fmt.Print("This makes your policy root: a separate key that approves your devices and signs your machines' rules.\n" +
+			"It goes on your sticks as its own file, locked with the passphrase you already use for them. Nothing new to write down.\n\n")
+		k, _, err := newRootKey()
+		if err != nil {
+			return err
+		}
+		key = k
+	}
+	for _, d := range drives {
+		_, pass, err := readStickKey(d) // proves the stick's passphrase; the root gets the same one
+		if err != nil {
+			return err
+		}
+		if err := writeRootFile(filepath.Join(d, usbDir, rootKeyFile), key, pass, DefaultArgon2); err != nil {
+			return fmt.Errorf("%s: %w", driveName(d), err)
+		}
+		fmt.Printf("%s: policy root written and read back.\n", driveName(d))
+	}
+	rk, err := rootKeyOf(key)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nYour policy root: %s\n", rk.pin())
+	if len(drives) == 1 {
+		fmt.Println("Only one stick is plugged in. Plug the other and run `p3sig root init` again: it copies this root, it does not make a new one.")
+	}
+	fmt.Println("Next: make it your account's root. If your account has a root already (`p3sig root status`), hand it over:\n" +
+		"  p3sig root rotate --old-root-key usb --new-root-key root\nOtherwise: p3sig policy root --root-key root")
 	return nil
 }
 
