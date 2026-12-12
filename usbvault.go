@@ -402,6 +402,14 @@ func usbRegister(f map[string]string, key ed25519.PrivateKey) error {
 		if err != nil {
 			return fmt.Errorf("--register-with: %w", err)
 		}
+		if old.Equal(key) || userRequestKey(apiBase, "whoami", old, nil, nil) != nil {
+			// The saved login key IS this new key (an account emptied by start-over, or a
+			// first setup): nothing on the account can vouch for it, so it is added on the site.
+			pub := base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
+			fmt.Printf("Last step, on p3sig.com: sign in, open Vault keys, under \"I have a key\" paste:\n\n  %s\n\n"+
+				"Then this computer can use it: p3sig login --key usb\n", pub)
+			return nil
+		}
 		added, err := addVaultKey(func(action string, extra url.Values, v any) error {
 			return userRequestKey(apiBase, action, old, extra, v)
 		}, old, key, firstNonEmpty(f["label"], "Vault USB"), time.Now())
