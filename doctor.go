@@ -517,6 +517,9 @@ func printDoctor(w io.Writer, r doctorReport) {
 
 // stickLabel: DAILY / SAFE from the volume name (P3SIG-DAILY, …) or PUBLIC-KEY.txt.
 func stickLabel(drive string) string {
+	if n := readStickName(drive); n != "" { // the name p3sig gave it
+		return n
+	}
 	up := strings.ToUpper(filepath.Base(filepath.Clean(drive)))
 	for _, l := range []string{"DAILY", "SAFE"} {
 		if strings.Contains(up, l) {

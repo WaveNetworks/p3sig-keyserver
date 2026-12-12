@@ -190,6 +190,9 @@ func migrateOne(drive string, f map[string]string, in *bufio.Reader, vcTried *[]
 	if err := storeOnUSBAllow(drive, key, stickPass, DefaultArgon2, vcLegacyFiles); err != nil {
 		return err
 	}
+	if readStickName(drive) == "" && stickLabel(drive) != "" { // keep the drive's DAILY / SAFE as its p3sig name
+		_ = nameStick(drive, stickLabel(drive))
+	}
 	fmt.Printf("%s done: your vault key (%s) is on it in the p3sig format and opens with your sticks' passphrase (read back and checked). The old container is still there.\n\n", name, fp)
 	return nil
 }

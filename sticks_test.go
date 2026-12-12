@@ -104,3 +104,23 @@ func TestUnlockOnStickReusesThePassphrase(t *testing.T) {
 		t.Fatalf("opened %d times", n)
 	}
 }
+
+func TestStickNames(t *testing.T) {
+	if got := cleanStickName(" office safe!\n"); got != "OFFICE-SAFE" {
+		t.Fatalf("got %q", got)
+	}
+	d := filepath.Join(t.TempDir(), "NO NAME")
+	os.MkdirAll(d, 0o700)
+	if stickLabel(d) != "" {
+		t.Fatal("an unnamed stick has no label")
+	}
+	if err := nameStick(d, "safe"); err != nil {
+		t.Fatal(err)
+	}
+	if stickLabel(d) != "SAFE" || driveName(d) != "SAFE" {
+		t.Fatalf("label %q name %q", stickLabel(d), driveName(d))
+	}
+	if st, err := usbState(d); err != nil || st != "blank" {
+		t.Fatalf("a named stick with no key is still blank: %q %v", st, err)
+	}
+}

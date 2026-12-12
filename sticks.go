@@ -12,10 +12,14 @@ package main
 // same key.
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 // stickPass is this run's passphrase for the sticks, once one has opened something.
@@ -117,4 +121,84 @@ func readStickKey(drive string) (ed25519.PrivateKey, []byte, error) {
 		return err
 	})
 	return key, pass, err
+}
+
+// Stick names (owner 12-12: "I like it when it has defaults. it's good to tell
+// people that naming something SAFE vs DAILY is good idea"). The name lives on
+// the stick (P3SIG/NAME) so every OS and every command shows the same one; the
+// drive itself is renamed too where the OS allows it without admin rights.
+const stickNameFile = "NAME"
+
+const namesNote = "Name each stick for where it lives: DAILY stays with you, SAFE goes in your safe.\n" +
+	"p3sig shows the name whenever it needs a stick, so you always know which one it means.\n"
+
+// readStickName: the name p3sig gave this stick ("" if none).
+func readStickName(drive string) string {
+	b, err := os.ReadFile(filepath.Join(drive, usbDir, stickNameFile))
+	if err != nil {
+		return ""
+	}
+	return cleanStickName(string(b))
+}
+
+// cleanStickName: upper case letters, digits and dashes, at most 16.
+func cleanStickName(s string) string {
+	var out []rune
+	for _, r := range strings.ToUpper(strings.TrimSpace(s)) {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
+			out = append(out, r)
+		case r == ' ' || r == '_':
+			out = append(out, '-')
+		}
+		if len(out) == 16 {
+			break
+		}
+	}
+	return string(out)
+}
+
+// askStickName: Enter keeps the default.
+func askStickName(in *bufio.Reader, def string) string {
+	fmt.Printf("Name for this stick [%s]: ", def)
+	line, _ := in.ReadString('\n')
+	if n := cleanStickName(line); n != "" {
+		return n
+	}
+	return def
+}
+
+// nameStick writes the name onto the stick and, where the OS allows it without
+// admin rights, renames the drive to P3SIG-NAME (FAT labels hold 11 characters).
+func nameStick(drive, name string) error {
+	name = cleanStickName(name)
+	if name == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Join(drive, usbDir), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(drive, usbDir, stickNameFile), []byte(name+"\n"), 0o644); err != nil {
+		return err
+	}
+	label := "P3SIG-" + name
+	if len(label) > 11 {
+		label = name
+		if len(label) > 11 {
+			label = label[:11]
+		}
+	}
+	renameDrive(drive, label) // best effort: the NAME file is what p3sig reads
+	return nil
+}
+
+// renameDrive: macOS and Windows rename a removable drive without admin rights;
+// Linux needs root to relabel a mounted FAT drive, so it is left as is there.
+func renameDrive(drive, label string) {
+	switch runtime.GOOS {
+	case "darwin":
+		_ = exec.Command("diskutil", "rename", drive, label).Run()
+	case "windows":
+		_ = exec.Command("cmd", "/c", "label", strings.TrimRight(filepath.VolumeName(drive), `\`), label).Run()
+	}
 }
